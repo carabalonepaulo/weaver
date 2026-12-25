@@ -1,0 +1,13 @@
+[package]
+name = "weaver-io"
+version = "0.1.0"
+edition = "2024"
+description = "weaver: IO support (polling reactor sockets + blocking-pool filesystem)"
+publish = false
+
+[dependencies]
+weaver-runtime = { path = "../weaver-runtime" }
+weaver-sync = { path = "../weaver-sync" }
+weaver-sync-core = { path = "../weaver-sync-core" }
+polling = "3"
+socket2 = "0.6"

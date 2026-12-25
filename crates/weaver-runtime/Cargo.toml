@@ -1,0 +1,13 @@
+[package]
+name = "weaver-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "weaver: M:N coroutine runtime (workers, timers, spawn/join, explicit Context)"
+publish = false
+
+[dependencies]
+weaver-coro = { path = "../weaver-coro" }
+weaver-sync = { path = "../weaver-sync" }
+weaver-sync-core = { path = "../weaver-sync-core" }
+crossbeam-deque = "0.8"
+parking = "2"

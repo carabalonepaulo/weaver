@@ -1,0 +1,10 @@
+[package]
+name = "weaver-sync"
+version = "0.1.0"
+edition = "2024"
+description = "weaver: blocking synchronization primitives for stackful coroutines (chan, oneshot, signal, semaphore, mutex, wait group, cancel token, broadcaster)"
+publish = false
+
+[dependencies]
+weaver-sync-core = { path = "../weaver-sync-core" }
+crossbeam-queue = "0.3"

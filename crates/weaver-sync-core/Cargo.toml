@@ -1,0 +1,9 @@
+[package]
+name = "weaver-sync-core"
+version = "0.1.0"
+edition = "2024"
+description = "weaver: parking/waker contract, wait queues and select engine shared by the runtime and sync primitives"
+publish = false
+
+[dependencies]
+crossbeam-queue = "0.3"

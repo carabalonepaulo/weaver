@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/weaver-coro",
+    "crates/weaver-sync-core",
+    "crates/weaver-sync",
+    "crates/weaver-runtime",
+    "crates/weaver-io",
+    "crates/weaver",
+]
+
+[profile.dev]
+panic = "unwind"

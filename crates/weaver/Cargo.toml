@@ -1,0 +1,13 @@
+[package]
+name = "weaver"
+version = "0.1.0"
+edition = "2024"
+description = "weaver: stackful coroutines + M:N runtime + blocking synchronization primitives for Rust, with normal traits and explicit Context (no async/await)"
+publish = false
+
+[dependencies]
+weaver-coro = { path = "../weaver-coro" }
+weaver-runtime = { path = "../weaver-runtime" }
+weaver-io = { path = "../weaver-io" }
+weaver-sync = { path = "../weaver-sync" }
+weaver-sync-core = { path = "../weaver-sync-core" }

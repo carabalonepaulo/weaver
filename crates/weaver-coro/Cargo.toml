@@ -1,0 +1,9 @@
+[package]
+name = "weaver-coro"
+version = "0.1.0"
+edition = "2024"
+description = "weaver: stackful cooperative coroutines for Rust (x86_64 Windows and Linux), with pooled stacks and forced-unwind cancellation"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
