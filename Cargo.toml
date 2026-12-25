@@ -6,6 +6,7 @@ members = [
     "crates/weaver-sync",
     "crates/weaver-runtime",
     "crates/weaver-io",
+    "crates/weaver-macros",
     "crates/weaver",
 ]
 

@@ -60,6 +60,7 @@ pub use weaver_runtime::{
     ScopedJoinHandle, Sleep, join_any, join_many,
 };
 pub use weaver_sync as sync;
+pub use weaver_macros::main;
 pub use weaver_sync_core as sync_core;
 pub use weaver_sync_core::{Complete, Operation};
 

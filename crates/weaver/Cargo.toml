@@ -9,5 +9,6 @@ publish = false
 weaver-coro = { path = "../weaver-coro" }
 weaver-runtime = { path = "../weaver-runtime" }
 weaver-io = { path = "../weaver-io" }
+weaver-macros = { path = "../weaver-macros" }
 weaver-sync = { path = "../weaver-sync" }
 weaver-sync-core = { path = "../weaver-sync-core" }

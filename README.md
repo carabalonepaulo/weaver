@@ -102,6 +102,29 @@ let result = select!(ctx,
   `Complete::Pending` to let the engine re-poll and re-register on a readiness
   hint), `unregister` and `take_output`.
 
+### Entry point macro
+
+`#[weaver::main]` wraps a blocking-style entry point in a default runtime:
+
+```rust
+use weaver::prelude::*;
+
+#[weaver::main]
+fn main(ctx: &mut Context) -> std::io::Result<()> {
+    let data = weaver::io::fs::read(ctx, "hello.txt").wait(ctx)?;
+    println!("{} bytes", data.len());
+    Ok(())
+}
+```
+
+The annotated function may take zero or one `&mut Context` parameter; the
+generated synchronous function keeps its name, visibility and return type and
+runs the body with `Runtime::block_on` (so the return type must be
+`Send + 'static`). Options: `worker_threads = N`,
+`max_blocking_threads = N` and `crate = "path"` (alternate path to the
+`weaver` crate). `async fn` is rejected: weaver entry points are ordinary
+blocking-style functions.
+
 ### Cancellation and scopes
 
 - **`CancelToken`**: cooperative cancellation flag (a direct user-owned
