@@ -16,21 +16,22 @@
 
 use std::any::Any;
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crossbeam_deque::{Injector, Steal, Stealer, Worker as DequeWorker};
+use crossbeam_deque::{Steal, Stealer, Worker as DequeWorker};
 use parking::{Parker, Unparker};
 use weaver_coro as coro;
 use weaver_coro::{Coro, Outcome};
 use weaver_sync::CancelToken;
 use weaver_sync_core::{
-    Complete, Operation, Park, ParkAction, WaitQueue, WaiterId, Wake, WakeEvent, Waker, lock,
-    wake_waiter,
+    Complete, Operation, Park, ParkAction, WaitQueue, WaiterId, Wake, WakeEvent, WakeList, Waker,
+    lock, wake_waiter,
 };
 
 mod blocking;
@@ -241,23 +242,17 @@ impl Task {
     }
 }
 
-struct TaskWake {
-    task: Arc<Task>,
-    epoch: u32,
-}
-
-impl Wake for TaskWake {
-    fn wake(&self, event: WakeEvent) -> bool {
-        let task = &self.task;
+impl Wake for Task {
+    fn wake(self: Arc<Self>, epoch: u32, event: WakeEvent) -> bool {
         let enc = encode_event(event);
         if enc == EV_NONE {
             return false;
         }
         loop {
-            let s = task.state.load(Ordering::Acquire);
-            let (phase, ev, epoch) = unpack_state(s);
+            let s = self.state.load(Ordering::Acquire);
+            let (phase, ev, state_epoch) = unpack_state(s);
             // Stale waker from an older park attempt, or first delivery won.
-            if epoch != self.epoch || ev != EV_NONE {
+            if state_epoch != epoch || ev != EV_NONE {
                 return false;
             }
             match phase {
@@ -266,8 +261,8 @@ impl Wake for TaskWake {
                     // on a worker or switching out); the park/worker observes
                     // the event. In Parking, park itself turns this into an
                     // early wake without suspending.
-                    let new = pack_state(phase, enc, epoch);
-                    if task
+                    let new = pack_state(phase, enc, state_epoch);
+                    if self
                         .state
                         .compare_exchange_weak(s, new, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
@@ -277,13 +272,13 @@ impl Wake for TaskWake {
                 }
                 Phase::Suspended => {
                     // Suspended and idle: claim the wake and enqueue.
-                    let new = pack_state(Phase::Queued, enc, epoch);
-                    if task
+                    let new = pack_state(Phase::Queued, enc, state_epoch);
+                    if self
                         .state
                         .compare_exchange_weak(s, new, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        task.rt.schedule(self.task.clone());
+                        self.rt.schedule(self.clone());
                         return true;
                     }
                 }
@@ -293,24 +288,166 @@ impl Wake for TaskWake {
     }
 }
 
+/// Cross-thread task injection queue.
+///
+/// Worker-local scheduling pushes to the worker's own deque (no lock); tasks
+/// woken or spawned from other threads (blocking pool, driver threads, the
+/// main thread, other workers for pinned tasks) go through one of these
+/// queues. The queue is a `VecDeque` under a short mutex so its buffer is
+/// reused: pushing/popping in steady state never allocates (unlike block-based
+/// lock-free queues, which allocate a new block after the queue drains).
+struct InjectQueue {
+    queue: Mutex<VecDeque<Arc<Task>>>,
+}
+
+impl InjectQueue {
+    fn new() -> InjectQueue {
+        InjectQueue {
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn push(&self, task: Arc<Task>) {
+        lock(&self.queue).push_back(task);
+    }
+
+    fn is_empty(&self) -> bool {
+        lock(&self.queue).is_empty()
+    }
+
+    /// Pops one task. When `local` is given, also moves a batch of following
+    /// tasks into that worker's local deque so a burst crosses the lock once.
+    fn steal(&self, local: Option<&DequeWorker<Arc<Task>>>) -> Option<Arc<Task>> {
+        const BATCH: usize = 32;
+        let mut queue = lock(&self.queue);
+        if queue.is_empty() {
+            return None;
+        }
+        if let Some(local) = local {
+            let extra = (queue.len() - 1).min(BATCH - 1);
+            for _ in 0..extra {
+                if let Some(task) = queue.pop_front() {
+                    local.push(task);
+                }
+            }
+        }
+        queue.pop_front()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Timers
 // ---------------------------------------------------------------------------
 
 struct TimerEntry {
+    deadline: Instant,
+    id: u64,
     waker: Waker,
     event: WakeEvent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TimerKey {
+    deadline: Instant,
+    id: u64,
+    index: u32,
+    generation: u32,
+}
+
+struct TimerSlot {
+    generation: u32,
+    entry: Option<TimerEntry>,
+}
+
+/// Timer storage: a reusable slot table (one slot per peak concurrent timer)
+/// plus a min-heap of `(deadline, id, slot generation)` keys. Cancelled
+/// timers are removed from their slot immediately; their heap key becomes
+/// stale and is skipped lazily when it reaches the top. The heap compacts
+/// itself when stale keys outnumber live slots by too much.
 struct TimerState {
     next_id: u64,
-    map: BTreeMap<(Instant, u64), TimerEntry>,
+    slots: Vec<TimerSlot>,
+    free: Vec<u32>,
+    heap: BinaryHeap<Reverse<TimerKey>>,
+    active: usize,
+}
+
+impl TimerState {
+    fn new() -> TimerState {
+        TimerState {
+            next_id: 1,
+            slots: Vec::new(),
+            free: Vec::new(),
+            heap: BinaryHeap::new(),
+            active: 0,
+        }
+    }
+
+    /// Inserts an entry and its heap key. Returns the slot handle.
+    fn insert(&mut self, entry: TimerEntry) -> (u32, u32) {
+        let (index, generation) = match self.free.pop() {
+            Some(index) => (index, self.slots[index as usize].generation),
+            None => {
+                let index = self.slots.len() as u32;
+                self.slots.push(TimerSlot {
+                    generation: 1,
+                    entry: None,
+                });
+                (index, 1)
+            }
+        };
+        let key = TimerKey {
+            deadline: entry.deadline,
+            id: entry.id,
+            index,
+            generation,
+        };
+        self.slots[index as usize].entry = Some(entry);
+        self.active += 1;
+        self.heap.push(Reverse(key));
+        if self.heap.len() > self.active.saturating_mul(2).saturating_add(64) {
+            self.rebuild_heap();
+        }
+        (index, generation)
+    }
+
+    fn slot_is_live(&self, key: &TimerKey) -> bool {
+        self.slots.get(key.index as usize).is_some_and(|slot| {
+            slot.generation == key.generation && slot.entry.is_some()
+        })
+    }
+
+    /// Frees the occupied slot `index` and returns its entry.
+    fn take_slot(&mut self, index: u32) -> Option<TimerEntry> {
+        let slot = &mut self.slots[index as usize];
+        let entry = slot.entry.take()?;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.active -= 1;
+        self.free.push(index);
+        Some(entry)
+    }
+
+    /// Drops stale heap keys, re-queuing one key per live slot.
+    fn rebuild_heap(&mut self) {
+        let mut keys = Vec::with_capacity(self.active);
+        for (index, slot) in self.slots.iter().enumerate() {
+            if let Some(entry) = &slot.entry {
+                keys.push(Reverse(TimerKey {
+                    deadline: entry.deadline,
+                    id: entry.id,
+                    index: index as u32,
+                    generation: slot.generation,
+                }));
+            }
+        }
+        self.heap = BinaryHeap::from(keys);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct TimerReg {
-    deadline: Instant,
-    id: u64,
+    index: u32,
+    generation: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -360,11 +497,11 @@ impl Drop for WorkerTlsGuard {
 // ---------------------------------------------------------------------------
 
 struct RuntimeInner {
-    injector: Injector<Arc<Task>>,
+    injector: InjectQueue,
     stealers: Vec<Stealer<Arc<Task>>>,
     /// Per-worker injector for wakeups of pinned tasks coming from other
     /// threads; only the owning worker drains its injector.
-    remote_injectors: Vec<Injector<Arc<Task>>>,
+    remote_injectors: Vec<InjectQueue>,
     unparkers: Vec<Unparker>,
     /// Bit i set = worker i is parked/idle (workers are capped at 64).
     idle_mask: AtomicU64,
@@ -500,11 +637,18 @@ impl RuntimeInner {
     }
 
     fn add_timer(&self, deadline: Instant, waker: Waker, event: WakeEvent) -> TimerReg {
-        let mut timers = lock(&self.timers);
-        let id = timers.next_id;
-        timers.next_id += 1;
-        timers.map.insert((deadline, id), TimerEntry { waker, event });
-        drop(timers);
+        let (index, generation) = {
+            let mut timers = lock(&self.timers);
+            let id = timers.next_id;
+            timers.next_id += 1;
+            let entry = TimerEntry {
+                deadline,
+                id,
+                waker,
+                event,
+            };
+            timers.insert(entry)
+        };
 
         let ticks = self.ticks_at(deadline);
         let previous = self.next_timer_at.fetch_min(ticks, Ordering::AcqRel);
@@ -513,15 +657,23 @@ impl RuntimeInner {
             // park timeout.
             self.unpark_one();
         }
-        TimerReg { deadline, id }
+        TimerReg {
+            index,
+            generation,
+        }
     }
 
     fn cancel_timer(&self, reg: TimerReg) -> bool {
-        lock(&self.timers)
-            .map
-            .remove(&(reg.deadline, reg.id))
-            .is_some()
-        // A stale earlier `next_timer_at` only causes an early wake, where
+        let mut timers = lock(&self.timers);
+        let live = timers.slots.get(reg.index as usize).is_some_and(|slot| {
+            slot.generation == reg.generation && slot.entry.is_some()
+        });
+        if live {
+            let _ = timers.take_slot(reg.index);
+        }
+        live
+        // The heap key becomes stale and is skipped when it reaches the top;
+        // a stale earlier `next_timer_at` only causes an early wake, where
         // `fire_due_timers` recomputes the real next deadline.
     }
 
@@ -531,27 +683,36 @@ impl RuntimeInner {
 
     fn fire_due_timers(&self) {
         let now = Instant::now();
-        let mut due: Vec<TimerEntry> = Vec::new();
+        let mut wakes = WakeList::new();
         {
             let mut timers = lock(&self.timers);
-            while let Some((&key, _)) = timers.map.first_key_value() {
-                if key.0 > now {
+            while let Some(&Reverse(key)) = timers.heap.peek() {
+                if key.deadline > now {
                     break;
                 }
-                if let Some(entry) = timers.map.remove(&key) {
-                    due.push(entry);
+                timers.heap.pop();
+                if !timers.slot_is_live(&key) {
+                    continue;
+                }
+                if let Some(entry) = timers.take_slot(key.index) {
+                    wakes.push(entry.waker, entry.event);
                 }
             }
-            let next = timers
-                .map
-                .first_key_value()
-                .map(|(key, _)| self.ticks_at(key.0))
-                .unwrap_or(u64::MAX);
+            // Next live deadline: skip stale keys sitting at the top.
+            let next = loop {
+                match timers.heap.peek() {
+                    Some(&Reverse(key)) => {
+                        if timers.slot_is_live(&key) {
+                            break self.ticks_at(key.deadline);
+                        }
+                        timers.heap.pop();
+                    }
+                    None => break u64::MAX,
+                }
+            };
             self.next_timer_at.store(next, Ordering::Release);
         }
-        for entry in due {
-            entry.waker.wake(entry.event);
-        }
+        wakes.run();
     }
 
     fn active_scopes(&self, task: &Arc<Task>) -> Vec<Arc<ScopeData>> {
@@ -971,12 +1132,8 @@ fn next_task(rt: &Arc<RuntimeInner>, worker: &WorkerLocal) -> Option<Arc<Task>> 
     if let Some(task) = worker.local_tasks.borrow_mut().pop_front() {
         return Some(task);
     }
-    loop {
-        match rt.remote_injectors[worker.index].steal() {
-            Steal::Success(task) => worker.local_tasks.borrow_mut().push_back(task),
-            Steal::Retry => continue,
-            Steal::Empty => break,
-        }
+    while let Some(task) = rt.remote_injectors[worker.index].steal(None) {
+        worker.local_tasks.borrow_mut().push_back(task);
     }
     if let Some(task) = worker.local_tasks.borrow_mut().pop_front() {
         return Some(task);
@@ -985,12 +1142,8 @@ fn next_task(rt: &Arc<RuntimeInner>, worker: &WorkerLocal) -> Option<Arc<Task>> 
     if let Some(task) = worker.local.pop() {
         return Some(task);
     }
-    loop {
-        match rt.injector.steal_batch_and_pop(&worker.local) {
-            Steal::Success(task) => return Some(task),
-            Steal::Retry => continue,
-            Steal::Empty => break,
-        }
+    if let Some(task) = rt.injector.steal(Some(&worker.local)) {
+        return Some(task);
     }
     let n = rt.stealers.len();
     if n > 1 {
@@ -1679,6 +1832,30 @@ impl BlockingHandle {
     {
         self.inner.blocking.spawn(f);
     }
+
+    /// Queues a shared job object on the blocking pool.
+    ///
+    /// The job is queued as `Arc<dyn BlockingJob>` without boxing a closure,
+    /// so callers that already keep their state in an `Arc` (completion slot,
+    /// waker, work data) pay a single allocation for the whole job.
+    pub fn spawn_job(&self, job: Arc<dyn BlockingJob>) {
+        self.inner.blocking.spawn_job(job);
+    }
+}
+
+/// A shared blocking job queued with [`BlockingHandle::spawn_job`].
+///
+/// The pool calls [`BlockingJob::claim`] on a worker before running the job; a
+/// `false` return means the submitter cancelled the job while it was queued,
+/// and the worker skips it. Panics inside [`BlockingJob::run`] are caught by
+/// the pool worker.
+pub trait BlockingJob: Send + Sync + 'static {
+    /// Atomically claims the right to run the job. Returns `false` when the
+    /// job was cancelled before a worker got to it.
+    fn claim(&self) -> bool;
+
+    /// Runs the job. Called at most once, only after `claim` returned `true`.
+    fn run(self: Arc<Self>);
 }
 
 impl std::fmt::Debug for BlockingHandle {
@@ -1912,10 +2089,10 @@ impl Park for Context {
             }
         };
 
-        let waker = Waker::new(Arc::new(TaskWake {
-            task: task.clone(),
-            epoch,
-        }));
+        // The park-attempt epoch lives inline in the Waker; the target is the
+        // task itself, so creating a waker only bumps its refcount (no heap
+        // allocation per park attempt).
+        let waker = Waker::with_epoch(task.clone(), epoch);
 
         match register(waker) {
             ParkAction::Cancel => {
@@ -2151,15 +2328,12 @@ impl RuntimeBuilder {
         }
 
         let inner = Arc::new(RuntimeInner {
-            injector: Injector::new(),
+            injector: InjectQueue::new(),
             stealers,
-            remote_injectors: (0..self.worker_threads).map(|_| Injector::new()).collect(),
+            remote_injectors: (0..self.worker_threads).map(|_| InjectQueue::new()).collect(),
             unparkers,
             idle_mask: AtomicU64::new(0),
-            timers: Mutex::new(TimerState {
-                next_id: 1,
-                map: BTreeMap::new(),
-            }),
+            timers: Mutex::new(TimerState::new()),
             start: Instant::now(),
             next_timer_at: AtomicU64::new(u64::MAX),
             tasks: Mutex::new(HashMap::new()),

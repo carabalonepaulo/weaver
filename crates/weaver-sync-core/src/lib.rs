@@ -21,9 +21,11 @@
 
 mod completion;
 mod wait_list;
+mod wake_list;
 
 pub use completion::{Claimable, Completion};
 pub use wait_list::{WakeAllList, WaiterNode};
+pub use wake_list::WakeList;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -52,25 +54,47 @@ impl WakeEvent {
 }
 
 /// Target of a wake performed by a primitive or a timer.
+///
+/// `self: Arc<Self>` lets a task waker schedule the task (cloning the `Arc`)
+/// without a separate heap-allocated waker object per park attempt.
 pub trait Wake: Send + Sync + 'static {
-    /// Records `event` for the park attempt this waker belongs to and makes
-    /// the task runnable. Returns `false` when the waker is stale (the task
-    /// already resumed and moved on) or the attempt was already notified
-    /// (first delivery wins).
-    fn wake(&self, event: WakeEvent) -> bool;
+    /// Records `event` for the park attempt `epoch` and makes the task
+    /// runnable. Returns `false` when the waker is stale (the attempt already
+    /// ended) or the attempt was already notified (first delivery wins).
+    fn wake(self: Arc<Self>, epoch: u32, event: WakeEvent) -> bool;
 }
 
 /// Cloneable, type-erased waker for one park attempt.
+///
+/// Cloning a `Waker` only bumps the target's refcount; the park attempt epoch
+/// is stored inline here rather than in a per-attempt allocation.
 #[derive(Clone)]
-pub struct Waker(Arc<dyn Wake>);
+pub struct Waker {
+    target: Arc<dyn Wake>,
+    epoch: u32,
+}
 
 impl Waker {
+    /// Waker bound to epoch 0 (used by standalone primitives and tests). The
+    /// runtime creates wakers with [`Waker::with_epoch`].
     pub fn new(wake: Arc<dyn Wake>) -> Waker {
-        Waker(wake)
+        Waker::with_epoch(wake, 0)
+    }
+
+    pub fn with_epoch(wake: Arc<dyn Wake>, epoch: u32) -> Waker {
+        Waker {
+            target: wake,
+            epoch,
+        }
+    }
+
+    /// Park-attempt epoch this waker was created for.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
     }
 
     pub fn wake(&self, event: WakeEvent) -> bool {
-        self.0.wake(event)
+        self.target.clone().wake(self.epoch, event)
     }
 }
 

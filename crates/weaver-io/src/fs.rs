@@ -1,9 +1,12 @@
 //! Filesystem operations on the blocking pool, exposed as `Operation`s.
 //!
-//! Every function/method returns an [`FsOp`] / [`FileRead`] operation. The
-//! actual `std::fs` call is submitted to the runtime's blocking thread pool
-//! lazily, on the first `Operation::register` (when `.wait` or `select!`
-//! actually parks), so an arm that never parked never runs:
+//! Every function/method returns an operation value that describes the work
+//! inline. Nothing is allocated for the job machinery at construction: the
+//! work data (path, file handle, borrowed buffer, ...) lives in the operation
+//! itself. The first `Operation::register` (when `.wait` or `select!` actually
+//! parks) builds the shared job (one `Arc` holding work data, completion slot
+//! and waker) and queues it on the blocking pool, so an arm that never parked
+//! never runs and never allocates the job state:
 //!
 //! ```ignore
 //! // blocking style
@@ -19,50 +22,182 @@
 //!
 //! `File` and `DirEntry` keep a [`BlockingHandle`], so their operations don't
 //! need `ctx` at creation: `file.read(&mut buf)` / `file.write(data)` return
-//! operations directly (blocking form via `.wait(ctx)`).
+//! operations directly (blocking form via `.wait(ctx)`). Borrowed write
+//! buffers are copied into owned job data only when the operation registers,
+//! not when it is constructed.
 //!
 //! Cancellation semantics:
 //! * An operation dropped before ever being registered never submits a job.
 //! * Once submitted, dropping the operation tries `Pending -> Canceled`; a
 //!   job not yet claimed by a pool worker is skipped. This covers `select!`
 //!   losers, timeout and token cancellation.
-//! * A job already claimed cannot be aborted: it finishes on its thread and
-//!   its result is written into the heap-owned completion cell and dropped
-//!   there. Write-like operations may therefore still take effect after a
-//!   timeout/cancel (documented blocking-pool caveat).
+//! * A job already claimed cannot be aborted: it finishes on its thread, its
+//!   result is written into the job's completion slot and dropped there when
+//!   the operation is gone. Write-like operations may therefore still take
+//!   effect after a timeout/cancel (documented blocking-pool caveat).
 //!
-//! For v1 `File::read` / `File::write` / `File::write_all` copy slices
-//! to/from owned buffers so the blocking closure can be `'static`;
-//! `read_to_end`/`read_to_string` avoid the extra copy. A dedicated fs
-//! backend (io_uring) can refine this later without changing the API.
+//! `File::read` copies the bytes read by the job into the caller's buffer;
+//! the job keeps an owned staging buffer so a cancelled-but-claimed read can
+//! never write into a stack frame that is gone. `read_to_end`/`read_to_string`
+//! avoid the extra copy.
 
+use std::any::Any;
+use std::cell::UnsafeCell;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use weaver_runtime::{BlockingHandle, Context};
-use weaver_sync_core::{Claimable, Complete, Completion, Operation, Waker, wake_waiter};
+use weaver_runtime::{BlockingHandle, BlockingJob, Context};
+use weaver_sync_core::{Complete, Operation, Waker, wake_waiter};
 
 pub use std::fs::{FileType, Metadata, Permissions};
 pub use std::io::SeekFrom;
 
-type FsOutcome<T> = std::result::Result<io::Result<T>, Box<dyn std::any::Any + Send + 'static>>;
+type FsOutcome<T> = std::result::Result<io::Result<T>, Box<dyn Any + Send + 'static>>;
 
-/// Operation for a blocking-pool filesystem job with output `io::Result<T>`.
-pub struct FsOp<T> {
-    completion: Arc<Completion<FsOutcome<T>>>,
-    submit: Option<Box<dyn FnOnce((Waker, u32)) -> bool + Send>>,
-    out: Option<io::Result<T>>,
-    panic: Option<Box<dyn std::any::Any + Send + 'static>>,
+const PENDING: u8 = 0;
+const CLAIMED: u8 = 1;
+const CANCELED: u8 = 2;
+const DONE: u8 = 3;
+
+/// Owned work executed on a blocking-pool worker.
+trait FsWork: Send + 'static {
+    type Output: Send + 'static;
+    fn run(self) -> io::Result<Self::Output>;
 }
 
-impl<T> FsOp<T> {
+/// Work described by a closure created at registration time.
+struct FnJob<F>(F);
+
+impl<F, T> FsWork for FnJob<F>
+where
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    type Output = T;
+    fn run(self) -> io::Result<T> {
+        (self.0)()
+    }
+}
+
+/// Operation-side description of a filesystem job.
+///
+/// The descriptor lives inline in the operation until registration. It may
+/// borrow caller data (for example a write buffer); `make_job` turns it into
+/// `'static` owned work when the operation actually parks.
+trait FsDescriptor {
+    type Output: Send + 'static;
+    type Job: FsWork<Output = Self::Output>;
+    fn make_job(self, handle: &BlockingHandle) -> Self::Job;
+}
+
+struct MakeJob<F>(F);
+
+impl<F, J> FsDescriptor for MakeJob<F>
+where
+    F: FnOnce(&BlockingHandle) -> J,
+    J: FsWork,
+{
+    type Output = J::Output;
+    type Job = J;
+    fn make_job(self, handle: &BlockingHandle) -> J {
+        (self.0)(handle)
+    }
+}
+
+/// Shared state of one submitted job: phase, result slot, owned work data and
+/// the waker of the waiting operation, all in a single allocation.
+struct FsJob<W: FsWork> {
+    phase: AtomicU8,
+    slot: UnsafeCell<Option<FsOutcome<W::Output>>>,
+    work: UnsafeCell<Option<W>>,
+    wake: UnsafeCell<Option<(Waker, u32)>>,
+}
+
+// SAFETY: `phase` orders every access to the UnsafeCell fields, as in
+// `weaver_sync_core::Completion`: the operation writes `work` and `wake`
+// before queueing the job; only the single worker that wins `claim` reads
+// `work`, writes `slot`, publishes `DONE` (Release) and then takes `wake`.
+// The operation reads/takes `slot` only after observing `DONE` (Acquire) and
+// drops the job if it is cancelled before a worker claims it.
+unsafe impl<W: FsWork> Send for FsJob<W> {}
+unsafe impl<W: FsWork> Sync for FsJob<W> {}
+
+impl<W: FsWork> FsJob<W> {
+    fn claim(&self) -> bool {
+        self.phase
+            .compare_exchange(PENDING, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+impl<W: FsWork> BlockingJob for FsJob<W> {
+    fn claim(&self) -> bool {
+        FsJob::claim(self)
+    }
+
+    fn run(self: Arc<Self>) {
+        // SAFETY: only the worker that won `PENDING -> CLAIMED` runs and takes
+        // the work; the waker is written before the job is queued.
+        let Some(work) = (unsafe { (*self.work.get()).take() }) else {
+            return;
+        };
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            work.run()
+        })) {
+            Ok(result) => Ok(result),
+            Err(payload) => Err(payload),
+        };
+        // SAFETY: single writer; the result is only read after `DONE`.
+        unsafe {
+            *self.slot.get() = Some(outcome);
+        }
+        self.phase.store(DONE, Ordering::Release);
+        // SAFETY: written once before queueing and taken once by the runner.
+        let wake = unsafe { (*self.wake.get()).take() };
+        if let Some((waker, case)) = wake {
+            let _ = wake_waiter(&waker, case, true);
+        }
+    }
+}
+
+/// Operation for a blocking-pool filesystem job whose type parameters are
+/// hidden behind `impl Operation` in the public API.
+struct JobOp<D: FsDescriptor> {
+    desc: Option<D>,
+    handle: BlockingHandle,
+    job: Option<Arc<FsJob<D::Job>>>,
+    out: Option<io::Result<D::Output>>,
+    panic: Option<Box<dyn Any + Send + 'static>>,
+}
+
+impl<D: FsDescriptor> JobOp<D> {
+    fn new(handle: BlockingHandle, desc: D) -> JobOp<D> {
+        JobOp {
+            desc: Some(desc),
+            handle,
+            job: None,
+            out: None,
+            panic: None,
+        }
+    }
+
     fn pull(&mut self) -> bool {
         if self.out.is_some() || self.panic.is_some() {
             return true;
         }
-        match self.completion.take() {
+        let Some(job) = self.job.as_ref() else {
+            return false;
+        };
+        if job.phase.load(Ordering::Acquire) != DONE {
+            return false;
+        }
+        // SAFETY: `DONE` was stored with Release by the single runner, which
+        // never touches the slot again; only this operation takes the result.
+        let outcome = unsafe { (*job.slot.get()).take() };
+        match outcome {
             Some(Ok(result)) => {
                 self.out = Some(result);
                 true
@@ -76,18 +211,23 @@ impl<T> FsOp<T> {
     }
 }
 
-impl<T> Drop for FsOp<T> {
+impl<D: FsDescriptor> Drop for JobOp<D> {
     fn drop(&mut self) {
-        if self.out.is_none() && self.panic.is_none() {
-            // Best effort: an unclaimed job is skipped by the pool worker; a
-            // claimed one finishes and its result is dropped with the cell.
-            self.completion.cancel();
+        // Best effort: an unclaimed job is skipped by the pool worker; a
+        // claimed one finishes and its result is dropped with the job.
+        if let Some(job) = &self.job {
+            let _ = job.phase.compare_exchange(
+                PENDING,
+                CANCELED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 }
 
-impl<T> Operation for FsOp<T> {
-    type Output = io::Result<T>;
+impl<D: FsDescriptor> Operation for JobOp<D> {
+    type Output = io::Result<D::Output>;
 
     fn try_ready(&mut self) -> bool {
         self.pull()
@@ -97,11 +237,22 @@ impl<T> Operation for FsOp<T> {
         if self.out.is_some() || self.panic.is_some() {
             return false;
         }
-        if let Some(submit) = self.submit.take() {
-            return submit((waker.clone(), case));
+        if self.job.is_some() {
+            // Re-registration after submit: the runtime only delivers Select
+            // wakes, so this is not expected; keep waiting on the submitted
+            // job.
+            return true;
         }
-        // Re-registration after submit: the runtime only delivers Select
-        // wakes, so this is not expected; keep waiting on the submitted job.
+        let desc = self.desc.take().expect("fs operation already submitted");
+        let work = desc.make_job(&self.handle);
+        let job = Arc::new(FsJob {
+            phase: AtomicU8::new(PENDING),
+            slot: UnsafeCell::new(None),
+            work: UnsafeCell::new(Some(work)),
+            wake: UnsafeCell::new(Some((waker.clone(), case))),
+        });
+        self.job = Some(job.clone());
+        self.handle.spawn_job(job);
         true
     }
 
@@ -121,7 +272,7 @@ impl<T> Operation for FsOp<T> {
 
     fn unregister(&mut self) {}
 
-    fn take_output(&mut self) -> io::Result<T> {
+    fn take_output(&mut self) -> io::Result<D::Output> {
         if let Some(payload) = self.panic.take() {
             std::panic::resume_unwind(payload);
         }
@@ -129,36 +280,12 @@ impl<T> Operation for FsOp<T> {
     }
 }
 
-fn fs_op<T, F>(handle: &BlockingHandle, f: F) -> FsOp<T>
+fn job_op<F, J>(handle: BlockingHandle, make: F) -> JobOp<MakeJob<F>>
 where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
+    F: FnOnce(&BlockingHandle) -> J,
+    J: FsWork,
 {
-    let completion = Completion::<FsOutcome<T>>::new();
-    let completion_submit = completion.clone();
-    let handle = handle.clone();
-    let submit = Box::new(move |wake: (Waker, u32)| {
-        let completion_run = completion_submit.clone();
-        let claim: Arc<dyn Claimable> = completion_submit.clone();
-        handle.spawn_detached(move || {
-            if !claim.claim() {
-                return;
-            }
-            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-                Ok(result) => Ok(result),
-                Err(payload) => Err(payload),
-            };
-            completion_run.finish(outcome);
-            let _ = wake_waiter(&wake.0, wake.1, true);
-        });
-        true
-    });
-    FsOp {
-        completion,
-        submit: Some(submit),
-        out: None,
-        panic: None,
-    }
+    JobOp::new(handle, MakeJob(make))
 }
 
 fn lock_file(file: &Mutex<std::fs::File>) -> std::sync::MutexGuard<'_, std::fs::File> {
@@ -188,94 +315,147 @@ impl File {
 
     /// Operation that reads up to `buf.len()` bytes into `buf`; blocking form:
     /// `file.read(&mut buf).wait(ctx)?`.
+    ///
+    /// The job reads into an owned staging buffer (allocated by the worker,
+    /// sized to `buf.len()`) and the bytes are copied into `buf` when the
+    /// output is taken.
     pub fn read<'a>(&self, buf: &'a mut [u8]) -> FileRead<'a> {
-        let inner = self.inner.clone();
-        let len = buf.len();
-        let data = fs_op(&self.handle, move || {
-            let mut tmp = vec![0u8; len];
-            let n = io::Read::read(&mut *lock_file(&inner), &mut tmp)?;
-            tmp.truncate(n);
-            Ok(tmp)
-        });
-        FileRead { buf, data }
+        let desc = ReadInto {
+            file: self.inner.clone(),
+            len: buf.len(),
+        };
+        FileRead {
+            buf,
+            op: JobOp::new(self.handle.clone(), desc),
+        }
     }
 
-    pub fn read_to_end(&self) -> FsOp<Vec<u8>> {
+    pub fn read_to_end(&self) -> impl Operation<Output = io::Result<Vec<u8>>> + use<> {
         let inner = self.inner.clone();
-        fs_op(&self.handle, move || {
-            let mut out = Vec::new();
-            io::Read::read_to_end(&mut *lock_file(&inner), &mut out)?;
-            Ok(out)
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || {
+                let mut out = Vec::new();
+                io::Read::read_to_end(&mut *lock_file(&inner), &mut out)?;
+                Ok(out)
+            })
         })
     }
 
-    pub fn read_to_string(&self) -> FsOp<String> {
+    pub fn read_to_string(&self) -> impl Operation<Output = io::Result<String>> + use<> {
         let inner = self.inner.clone();
-        fs_op(&self.handle, move || {
-            let mut out = String::new();
-            io::Read::read_to_string(&mut *lock_file(&inner), &mut out)?;
-            Ok(out)
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || {
+                let mut out = String::new();
+                io::Read::read_to_string(&mut *lock_file(&inner), &mut out)?;
+                Ok(out)
+            })
         })
     }
 
-    pub fn write(&self, buf: &[u8]) -> FsOp<usize> {
+    /// Operation that writes `buf`. The bytes are copied into the job only
+    /// when the operation registers (parks), not when it is constructed.
+    pub fn write<'a>(&self, buf: &'a [u8]) -> impl Operation<Output = io::Result<usize>> + use<'a> {
         let inner = self.inner.clone();
-        let data = buf.to_vec();
-        fs_op(&self.handle, move || {
-            io::Write::write(&mut *lock_file(&inner), &data)
+        job_op(self.handle.clone(), move |_| {
+            let data = buf.to_vec();
+            FnJob(move || io::Write::write(&mut *lock_file(&inner), &data))
         })
     }
 
-    pub fn write_all(&self, buf: &[u8]) -> FsOp<()> {
+    /// Operation that writes all of `buf`; the bytes are copied into the job
+    /// only when the operation registers (parks).
+    pub fn write_all<'a>(&self, buf: &'a [u8]) -> impl Operation<Output = io::Result<()>> + use<'a> {
         let inner = self.inner.clone();
-        let data = buf.to_vec();
-        fs_op(&self.handle, move || {
-            io::Write::write_all(&mut *lock_file(&inner), &data)
+        job_op(self.handle.clone(), move |_| {
+            let data = buf.to_vec();
+            FnJob(move || io::Write::write_all(&mut *lock_file(&inner), &data))
         })
     }
 
-    pub fn flush(&self) -> FsOp<()> {
+    pub fn flush(&self) -> impl Operation<Output = io::Result<()>> + use<> {
         let inner = self.inner.clone();
-        fs_op(&self.handle, move || {
-            io::Write::flush(&mut *lock_file(&inner))
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || io::Write::flush(&mut *lock_file(&inner)))
         })
     }
 
-    pub fn seek(&self, pos: SeekFrom) -> FsOp<u64> {
+    pub fn seek(&self, pos: SeekFrom) -> impl Operation<Output = io::Result<u64>> + use<> {
         let inner = self.inner.clone();
-        fs_op(&self.handle, move || {
-            io::Seek::seek(&mut *lock_file(&inner), pos)
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || io::Seek::seek(&mut *lock_file(&inner), pos))
         })
     }
 
-    pub fn sync_all(&self) -> FsOp<()> {
+    pub fn sync_all(&self) -> impl Operation<Output = io::Result<()>> + use<> {
         let inner = self.inner.clone();
-        fs_op(&self.handle, move || lock_file(&inner).sync_all())
-    }
-
-    pub fn sync_data(&self) -> FsOp<()> {
-        let inner = self.inner.clone();
-        fs_op(&self.handle, move || lock_file(&inner).sync_data())
-    }
-
-    pub fn set_len(&self, size: u64) -> FsOp<()> {
-        let inner = self.inner.clone();
-        fs_op(&self.handle, move || lock_file(&inner).set_len(size))
-    }
-
-    pub fn metadata(&self) -> FsOp<Metadata> {
-        let inner = self.inner.clone();
-        fs_op(&self.handle, move || lock_file(&inner).metadata())
-    }
-
-    pub fn try_clone(&self) -> FsOp<File> {
-        let inner = self.inner.clone();
-        let handle = self.handle.clone();
-        let job_handle = handle.clone();
-        fs_op(&handle, move || {
-            let cloned = lock_file(&inner).try_clone()?;
-            Ok(File::from_std(job_handle, cloned))
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || lock_file(&inner).sync_all())
         })
+    }
+
+    pub fn sync_data(&self) -> impl Operation<Output = io::Result<()>> + use<> {
+        let inner = self.inner.clone();
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || lock_file(&inner).sync_data())
+        })
+    }
+
+    pub fn set_len(&self, size: u64) -> impl Operation<Output = io::Result<()>> + use<> {
+        let inner = self.inner.clone();
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || lock_file(&inner).set_len(size))
+        })
+    }
+
+    pub fn metadata(&self) -> impl Operation<Output = io::Result<Metadata>> + use<> {
+        let inner = self.inner.clone();
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || lock_file(&inner).metadata())
+        })
+    }
+
+    pub fn try_clone(&self) -> impl Operation<Output = io::Result<File>> + use<> {
+        let inner = self.inner.clone();
+        job_op(self.handle.clone(), move |handle| {
+            let handle = handle.clone();
+            FnJob(move || {
+                let cloned = lock_file(&inner).try_clone()?;
+                Ok(File::from_std(handle, cloned))
+            })
+        })
+    }
+}
+
+// --- Derived operations that keep their own non-generic type ----------------
+
+struct ReadInto {
+    file: Arc<Mutex<std::fs::File>>,
+    len: usize,
+}
+
+struct ReadIntoJob {
+    file: Arc<Mutex<std::fs::File>>,
+    len: usize,
+}
+
+impl FsDescriptor for ReadInto {
+    type Output = Vec<u8>;
+    type Job = ReadIntoJob;
+    fn make_job(self, _handle: &BlockingHandle) -> ReadIntoJob {
+        ReadIntoJob {
+            file: self.file,
+            len: self.len,
+        }
+    }
+}
+
+impl FsWork for ReadIntoJob {
+    type Output = Vec<u8>;
+    fn run(self) -> io::Result<Vec<u8>> {
+        let mut tmp = vec![0u8; self.len];
+        let n = io::Read::read(&mut *lock_file(&self.file), &mut tmp)?;
+        tmp.truncate(n);
+        Ok(tmp)
     }
 }
 
@@ -283,30 +463,30 @@ impl File {
 /// borrowed buffer when the output is taken.
 pub struct FileRead<'a> {
     buf: &'a mut [u8],
-    data: FsOp<Vec<u8>>,
+    op: JobOp<ReadInto>,
 }
 
 impl Operation for FileRead<'_> {
     type Output = io::Result<usize>;
 
     fn try_ready(&mut self) -> bool {
-        self.data.try_ready()
+        self.op.try_ready()
     }
 
     fn register(&mut self, waker: &Waker, case: u32) -> bool {
-        self.data.register(waker, case)
+        self.op.register(waker, case)
     }
 
     fn complete(&mut self, ok: bool) -> Complete {
-        self.data.complete(ok)
+        self.op.complete(ok)
     }
 
     fn unregister(&mut self) {
-        self.data.unregister();
+        self.op.unregister();
     }
 
     fn take_output(&mut self) -> io::Result<usize> {
-        match self.data.take_output() {
+        match self.op.take_output() {
             Ok(bytes) => {
                 let n = bytes.len();
                 if n > 0 {
@@ -368,14 +548,19 @@ impl OpenOptions {
         self
     }
 
-    pub fn open<P: AsRef<Path>>(&self, ctx: &Context, path: P) -> FsOp<File> {
+    pub fn open<P: AsRef<Path>>(
+        &self,
+        ctx: &Context,
+        path: P,
+    ) -> impl Operation<Output = io::Result<File>> + use<P> {
         let opts = self.inner.clone();
         let path = path.as_ref().to_path_buf();
-        let handle = ctx.blocking_handle();
-        let job_handle = handle.clone();
-        fs_op(&handle, move || {
-            let file = opts.open(path)?;
-            Ok(File::from_std(job_handle, file))
+        job_op(ctx.blocking_handle(), move |handle| {
+            let handle = handle.clone();
+            FnJob(move || {
+                let file = opts.open(path)?;
+                Ok(File::from_std(handle, file))
+            })
         })
     }
 }
@@ -384,101 +569,165 @@ impl OpenOptions {
 // Free functions
 // ---------------------------------------------------------------------------
 
-pub fn open<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<File> {
+pub fn open<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<File>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    let handle = ctx.blocking_handle();
-    let job_handle = handle.clone();
-    fs_op(&handle, move || {
-        let file = std::fs::File::open(path)?;
-        Ok(File::from_std(job_handle, file))
+    job_op(ctx.blocking_handle(), move |handle| {
+        let handle = handle.clone();
+        FnJob(move || {
+            let file = std::fs::File::open(path)?;
+            Ok(File::from_std(handle, file))
+        })
     })
 }
 
-pub fn create<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<File> {
+pub fn create<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<File>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    let handle = ctx.blocking_handle();
-    let job_handle = handle.clone();
-    fs_op(&handle, move || {
-        let file = std::fs::File::create(path)?;
-        Ok(File::from_std(job_handle, file))
+    job_op(ctx.blocking_handle(), move |handle| {
+        let handle = handle.clone();
+        FnJob(move || {
+            let file = std::fs::File::create(path)?;
+            Ok(File::from_std(handle, file))
+        })
     })
 }
 
-pub fn read<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<Vec<u8>> {
+pub fn read<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<Vec<u8>>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::read(path))
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::read(path))
+    })
 }
 
-pub fn read_to_string<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<String> {
+pub fn read_to_string<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<String>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::read_to_string(path))
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::read_to_string(path))
+    })
 }
 
+/// Operation that writes `contents` to `path`. The contents are copied into
+/// owned job data only when the operation registers (parks).
 pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(
     ctx: &Context,
     path: P,
     contents: C,
-) -> FsOp<()> {
+) -> impl Operation<Output = io::Result<()>> + use<P, C> {
     let path = path.as_ref().to_path_buf();
-    let contents = contents.as_ref().to_vec();
-    fs_op(&ctx.blocking_handle(), move || {
-        std::fs::write(path, contents)
+    job_op(ctx.blocking_handle(), move |_| {
+        let contents = contents.as_ref().to_vec();
+        FnJob(move || std::fs::write(path, contents))
     })
 }
 
-pub fn metadata<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<Metadata> {
+pub fn metadata<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<Metadata>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::metadata(path))
-}
-
-pub fn symlink_metadata<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<Metadata> {
-    let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || {
-        std::fs::symlink_metadata(path)
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::metadata(path))
     })
 }
 
-pub fn try_exists<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<bool> {
+pub fn symlink_metadata<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<Metadata>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || path.try_exists())
-}
-
-pub fn canonicalize<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<PathBuf> {
-    let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::canonicalize(path))
-}
-
-pub fn read_link<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<PathBuf> {
-    let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::read_link(path))
-}
-
-pub fn create_dir<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<()> {
-    let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::create_dir(path))
-}
-
-pub fn create_dir_all<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<()> {
-    let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || {
-        std::fs::create_dir_all(path)
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::symlink_metadata(path))
     })
 }
 
-pub fn remove_file<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<()> {
+pub fn try_exists<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<bool>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::remove_file(path))
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || path.try_exists())
+    })
 }
 
-pub fn remove_dir<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<()> {
+pub fn canonicalize<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<PathBuf>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::remove_dir(path))
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::canonicalize(path))
+    })
 }
 
-pub fn remove_dir_all<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<()> {
+pub fn read_link<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<PathBuf>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || {
-        std::fs::remove_dir_all(path)
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::read_link(path))
+    })
+}
+
+pub fn create_dir<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<()>> + use<P> {
+    let path = path.as_ref().to_path_buf();
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::create_dir(path))
+    })
+}
+
+pub fn create_dir_all<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<()>> + use<P> {
+    let path = path.as_ref().to_path_buf();
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::create_dir_all(path))
+    })
+}
+
+pub fn remove_file<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<()>> + use<P> {
+    let path = path.as_ref().to_path_buf();
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::remove_file(path))
+    })
+}
+
+pub fn remove_dir<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<()>> + use<P> {
+    let path = path.as_ref().to_path_buf();
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::remove_dir(path))
+    })
+}
+
+pub fn remove_dir_all<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<()>> + use<P> {
+    let path = path.as_ref().to_path_buf();
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::remove_dir_all(path))
     })
 }
 
@@ -486,31 +735,35 @@ pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(
     ctx: &Context,
     from: P,
     to: Q,
-) -> FsOp<()> {
+) -> impl Operation<Output = io::Result<()>> + use<P, Q> {
     let from = from.as_ref().to_path_buf();
     let to = to.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::rename(from, to))
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::rename(from, to))
+    })
 }
 
 pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(
     ctx: &Context,
     from: P,
     to: Q,
-) -> FsOp<u64> {
+) -> impl Operation<Output = io::Result<u64>> + use<P, Q> {
     let from = from.as_ref().to_path_buf();
     let to = to.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || std::fs::copy(from, to))
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::copy(from, to))
+    })
 }
 
 pub fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(
     ctx: &Context,
     original: P,
     link: Q,
-) -> FsOp<()> {
+) -> impl Operation<Output = io::Result<()>> + use<P, Q> {
     let original = original.as_ref().to_path_buf();
     let link = link.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || {
-        std::fs::hard_link(original, link)
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::hard_link(original, link))
     })
 }
 
@@ -518,10 +771,10 @@ pub fn set_permissions<P: AsRef<Path>>(
     ctx: &Context,
     path: P,
     perm: Permissions,
-) -> FsOp<()> {
+) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    fs_op(&ctx.blocking_handle(), move || {
-        std::fs::set_permissions(path, perm)
+    job_op(ctx.blocking_handle(), move |_| {
+        FnJob(move || std::fs::set_permissions(path, perm))
     })
 }
 
@@ -547,30 +800,35 @@ impl DirEntry {
         self.file_type
     }
 
-    pub fn metadata(&self) -> FsOp<Metadata> {
+    pub fn metadata(&self) -> impl Operation<Output = io::Result<Metadata>> + use<> {
         let path = self.path.clone();
-        let handle = self.handle.clone();
-        fs_op(&handle, move || std::fs::metadata(path))
+        job_op(self.handle.clone(), move |_| {
+            FnJob(move || std::fs::metadata(path))
+        })
     }
 }
 
 /// Reads all entries of `path` on the blocking pool (directory order).
-pub fn read_dir<P: AsRef<Path>>(ctx: &Context, path: P) -> FsOp<Vec<DirEntry>> {
+pub fn read_dir<P: AsRef<Path>>(
+    ctx: &Context,
+    path: P,
+) -> impl Operation<Output = io::Result<Vec<DirEntry>>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    let handle = ctx.blocking_handle();
-    let job_handle = handle.clone();
-    fs_op(&handle, move || {
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            entries.push(DirEntry {
-                path: entry.path(),
-                file_name: entry.file_name(),
-                file_type,
-                handle: job_handle.clone(),
-            });
-        }
-        Ok(entries)
+    job_op(ctx.blocking_handle(), move |handle| {
+        let job_handle = handle.clone();
+        FnJob(move || {
+            let mut entries = Vec::new();
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                entries.push(DirEntry {
+                    path: entry.path(),
+                    file_name: entry.file_name(),
+                    file_type,
+                    handle: job_handle.clone(),
+                });
+            }
+            Ok(entries)
+        })
     })
 }

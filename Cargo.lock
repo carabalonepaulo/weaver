@@ -185,9 +185,6 @@ dependencies = [
 [[package]]
 name = "weaver-sync-core"
 version = "0.1.0"
-dependencies = [
- "crossbeam-queue",
-]
 
 [[package]]
 name = "windows-link"

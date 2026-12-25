@@ -138,7 +138,7 @@ let result = select!(ctx,
 | `Semaphore` | Counting semaphore; `acquire()` returns a `Permit` released on drop. |
 | `Mutex<T>` | Blocking mutex; `lock()` returns a guard whose `Drop` releases the lock. |
 | `WaitGroup` | Counter with `add(n)`, `done()` and a `wait()` operation. |
-| `CancelToken` | Cancellation flag with hierarchy and lock-free wake-all waiters. |
+| `CancelToken` | Cancellation flag with hierarchy and reusable wake-all waiters. |
 
 ## IO
 
@@ -211,7 +211,8 @@ select!(ctx,
 
 - Free functions (`read`, `read_to_string`, `write`, `open`, `create`,
   `metadata`, `create_dir_all`, `remove_file`, `rename`, `copy`, `read_dir`,
-  ...) take `&Context` to schedule the blocking job and return `FsOp<T>`.
+  ...) take `&Context` and return `Operation` values that schedule the blocking
+  job lazily on the first `wait`/`select!` registration.
 - `File` and `DirEntry` store a `BlockingHandle`, so `file.read(&mut buf)`,
   `file.write(data)`, `file.seek(pos)`, `file.metadata()`, `entry.metadata()`
   etc. return operations without taking `ctx` at creation.

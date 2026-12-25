@@ -17,21 +17,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use weaver_sync_core::{
-    Complete,
-    Deliver, Operation, WaitQueue, WaiterId, Waker, lock, wake_waiter,
+    Complete, Deliver, Operation, WaitQueue, WaiterId, WakeList, Waker, lock,
 };
-
-struct WakeAction {
-    waker: Waker,
-    case: u32,
-    ok: bool,
-}
-
-fn run_wakes(actions: Vec<WakeAction>) {
-    for action in actions {
-        wake_waiter(&action.waker, action.case, action.ok);
-    }
-}
 
 struct RecvWaiter<T> {
     waker: Waker,
@@ -66,23 +53,19 @@ struct ChanState<T> {
 impl<T> ChanState<T> {
     /// Keeps a bounded buffer full: after a dequeue, pull the longest-parked
     /// sender's value into the buffer and wake it.
-    fn fill(&mut self, actions: &mut Vec<WakeAction>) {
+    fn fill(&mut self, actions: &mut WakeList) {
         if self.cap.is_none() {
             return;
         }
         if let Some((_, sender)) = self.send_waiters.pop_front() {
             if let Some(value) = sender.cell.take() {
                 self.items.push_back(value);
-                actions.push(WakeAction {
-                    waker: sender.waker,
-                    case: sender.case,
-                    ok: true,
-                });
+                actions.push_select(sender.waker, sender.case, true);
             }
         }
     }
 
-    fn close_sends(&mut self, actions: &mut Vec<WakeAction>) {
+    fn close_sends(&mut self, actions: &mut WakeList) {
         if self.send_closed {
             return;
         }
@@ -92,20 +75,12 @@ impl<T> ChanState<T> {
         // with a loss (None). The close wake writes the output directly.
         self.recv_waiters.drain_into(|_, waiter| {
             waiter.cell.write(None);
-            actions.push(WakeAction {
-                waker: waiter.waker,
-                case: waiter.case,
-                ok: false,
-            });
+            actions.push_select(waiter.waker, waiter.case, false);
         });
 
         // Parked bounded senders fail with their value back in their cell.
         self.send_waiters.drain_into(|_, waiter| {
-            actions.push(WakeAction {
-                waker: waiter.waker,
-                case: waiter.case,
-                ok: false,
-            });
+            actions.push_select(waiter.waker, waiter.case, false);
         });
     }
 }
@@ -184,7 +159,7 @@ impl<T> Clone for Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         {
             let mut st = lock(&self.inner.state);
             st.senders -= 1;
@@ -192,7 +167,7 @@ impl<T> Drop for Sender<T> {
                 st.close_sends(&mut actions);
             }
         }
-        run_wakes(actions);
+        actions.run();
     }
 }
 
@@ -215,12 +190,12 @@ impl<T> Sender<T> {
     /// Closes the sending side: further sends fail, parked receivers wake with
     /// `None`, and receivers may still drain buffered values before `None`.
     pub fn close(&self) {
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         {
             let mut st = lock(&self.inner.state);
             st.close_sends(&mut actions);
         }
-        run_wakes(actions);
+        actions.run();
     }
 }
 
@@ -240,7 +215,7 @@ impl<T> Operation for Send<'_, T> {
         if self.out.get_mut().is_some() {
             return true;
         }
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         {
             let mut st = lock(&self.inner.state);
             if st.send_closed || st.recv_closed {
@@ -254,13 +229,9 @@ impl<T> Operation for Send<'_, T> {
                 let v = self.value.get_mut().take().unwrap();
                 let prev = waiter.cell.write(Some(v));
                 debug_assert!(prev.is_none());
-                actions.push(WakeAction {
-                    waker: waiter.waker,
-                    case: waiter.case,
-                    ok: true,
-                });
+                actions.push_select(waiter.waker, waiter.case, true);
                 drop(st);
-                run_wakes(actions);
+                actions.run();
                 *self.out.get_mut() = Some(Ok(()));
                 return true;
             }
@@ -346,7 +317,7 @@ impl<T> Clone for Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         {
             let mut st = lock(&self.inner.state);
             st.receivers -= 1;
@@ -355,29 +326,21 @@ impl<T> Drop for Receiver<T> {
                 st.items.clear();
                 st.recv_waiters.drain_into(|_, waiter| {
                     waiter.cell.write(None);
-                    actions.push(WakeAction {
-                        waker: waiter.waker,
-                        case: waiter.case,
-                        ok: false,
-                    });
+                    actions.push_select(waiter.waker, waiter.case, false);
                 });
                 st.send_waiters.drain_into(|_, waiter| {
-                    actions.push(WakeAction {
-                        waker: waiter.waker,
-                        case: waiter.case,
-                        ok: false,
-                    });
+                    actions.push_select(waiter.waker, waiter.case, false);
                 });
             }
         }
-        run_wakes(actions);
+        actions.run();
     }
 }
 
 impl<T> Receiver<T> {
     /// Non-blocking receive.
     pub fn try_recv(&self) -> Option<T> {
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         let value = {
             let mut st = lock(&self.inner.state);
             let value = st.items.pop_front();
@@ -386,7 +349,7 @@ impl<T> Receiver<T> {
             }
             value
         };
-        run_wakes(actions);
+        actions.run();
         value
     }
 
@@ -417,13 +380,13 @@ impl<T> Operation for Recv<'_, T> {
         if self.out.get_mut().is_some() {
             return true;
         }
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         let mut st = lock(&self.inner.state);
         if let Some(value) = st.items.pop_front() {
             st.fill(&mut actions);
             *self.out.get_mut() = Some(Some(value));
             drop(st);
-            run_wakes(actions);
+            actions.run();
             return true;
         }
         if st.send_closed || st.recv_closed {
@@ -437,13 +400,13 @@ impl<T> Operation for Recv<'_, T> {
         if self.out.get_mut().is_some() {
             return false;
         }
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         let mut st = lock(&self.inner.state);
         if let Some(value) = st.items.pop_front() {
             st.fill(&mut actions);
             *self.out.get_mut() = Some(Some(value));
             drop(st);
-            run_wakes(actions);
+            actions.run();
             return false;
         }
         if st.send_closed || st.recv_closed {

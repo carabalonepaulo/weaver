@@ -4,14 +4,14 @@
 //! buffered (an emit with no waiters is dropped). `close` wakes current and
 //! future waiters with `false`.
 //!
-//! Waiter registration is lock-free: [`WakeAllList`] (atomic waiter nodes +
-//! SegQueue) and an `AtomicBool` for `closed`.
+//! Waiters live in a [`WakeAllList`] (reusable slot table) and `closed` is an
+//! `AtomicBool`.
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use weaver_sync_core::{Complete, Operation, WaiterNode, Waker, WakeAllList};
+use weaver_sync_core::{Complete, Operation, WaiterNode, WakeAllList, Waker};
 
 struct SignalInner {
     closed: AtomicBool,
@@ -73,7 +73,7 @@ impl Default for Signal {
 pub struct SignalWait<'a> {
     inner: &'a SignalInner,
     out: UnsafeCell<Option<bool>>,
-    node: Option<Arc<WaiterNode>>,
+    node: Option<WaiterNode<'a>>,
 }
 
 impl Operation for SignalWait<'_> {
@@ -98,11 +98,11 @@ impl Operation for SignalWait<'_> {
             *self.out.get_mut() = Some(false);
             return false;
         }
-        let node = self.inner.waiters.register(waker.clone(), case);
+        let mut node = self.inner.waiters.register(waker.clone(), case);
         // Re-check after publishing the waiter: if close happened after the
-        // first check and its wake_all already ran, cancel our node (tombstone
-        // dropped by compaction) and retry through try_ready. If cancel fails
-        // the node was claimed by a wake in flight, which will wake us.
+        // first check and its wake_all already ran, cancel our node and retry
+        // through try_ready. If cancel fails the node was claimed by a wake in
+        // flight, which will wake us.
         if self.inner.closed.load(Ordering::Acquire) {
             if node.cancel() {
                 *self.out.get_mut() = Some(false);
@@ -122,7 +122,7 @@ impl Operation for SignalWait<'_> {
     }
 
     fn unregister(&mut self) {
-        if let Some(node) = self.node.take() {
+        if let Some(mut node) = self.node.take() {
             let _ = node.cancel();
         }
     }

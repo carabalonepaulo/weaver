@@ -9,8 +9,7 @@ use std::cell::UnsafeCell;
 use std::sync::{Arc, Mutex};
 
 use weaver_sync_core::{
-    Complete,
-    Operation, WaitQueue, WaiterId, Waker, lock, wake_waiter,
+    Complete, Operation, WaitQueue, WaiterId, WakeList, Waker, lock,
 };
 
 use crate::Closed;
@@ -58,18 +57,20 @@ impl<T> OneShotSender<T> {
     /// if the receiver is already gone.
     pub fn send(mut self, value: T) -> Result<(), T> {
         let inner = self.inner.take().expect("sender already consumed");
-        let mut waiters = {
+        let mut wakes = WakeList::new();
+        {
             let mut st = lock(&inner.state);
             if st.closed || st.sent {
                 return Err(value);
             }
             st.sent = true;
             st.value = Some(value);
-            std::mem::replace(&mut st.waiters, WaitQueue::new())
-        };
-        waiters.drain_into(|_, waiter| {
-            wake_waiter(&waiter.waker, waiter.case, true);
-        });
+            // Drain in place so the wait queue keeps its capacity for reuse.
+            st.waiters.drain_into(|_, waiter| {
+                wakes.push_select(waiter.waker, waiter.case, true);
+            });
+        }
+        wakes.run();
         Ok(())
     }
 
@@ -88,17 +89,18 @@ impl<T> OneShotSender<T> {
 impl<T> Drop for OneShotSender<T> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            let mut waiters = {
+            let mut wakes = WakeList::new();
+            {
                 let mut st = lock(&inner.state);
                 if st.sent {
                     return;
                 }
                 st.closed = true;
-                std::mem::replace(&mut st.waiters, WaitQueue::new())
-            };
-            waiters.drain_into(|_, waiter| {
-                wake_waiter(&waiter.waker, waiter.case, false);
-            });
+                st.waiters.drain_into(|_, waiter| {
+                    wakes.push_select(waiter.waker, waiter.case, false);
+                });
+            }
+            wakes.run();
         }
     }
 }
@@ -109,17 +111,18 @@ pub struct OneShotReceiver<T> {
 
 impl<T> Drop for OneShotReceiver<T> {
     fn drop(&mut self) {
-        let mut waiters = {
+        let mut wakes = WakeList::new();
+        {
             let mut st = lock(&self.inner.state);
             if !st.sent {
                 st.closed = true;
             }
             st.value.take();
-            std::mem::replace(&mut st.waiters, WaitQueue::new())
-        };
-        waiters.drain_into(|_, waiter| {
-            wake_waiter(&waiter.waker, waiter.case, false);
-        });
+            st.waiters.drain_into(|_, waiter| {
+                wakes.push_select(waiter.waker, waiter.case, false);
+            });
+        }
+        wakes.run();
     }
 }
 

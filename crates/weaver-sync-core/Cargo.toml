@@ -6,4 +6,3 @@ description = "weaver: parking/waker contract, wait queues and select engine sha
 publish = false
 
 [dependencies]
-crossbeam-queue = "0.3"

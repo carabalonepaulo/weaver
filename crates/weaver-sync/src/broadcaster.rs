@@ -15,8 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use weaver_sync_core::{
-    Complete,
-    Operation, WaitQueue, WaiterId, Waker, lock, wake_waiter,
+    Complete, Operation, WaitQueue, WaiterId, WakeList, Waker, lock,
 };
 
 use crate::Closed;
@@ -75,18 +74,6 @@ struct BcInner<T> {
     state: Mutex<BcState<T>>,
 }
 
-struct WakeAction {
-    waker: Waker,
-    case: u32,
-    ok: bool,
-}
-
-fn run_wakes(actions: Vec<WakeAction>) {
-    for action in actions {
-        wake_waiter(&action.waker, action.case, action.ok);
-    }
-}
-
 pub struct Broadcaster<T: Clone> {
     inner: Arc<BcInner<T>>,
 }
@@ -102,7 +89,7 @@ impl<T: Clone> Clone for Broadcaster<T> {
 
 impl<T: Clone> Drop for Broadcaster<T> {
     fn drop(&mut self) {
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         {
             let mut st = lock(&self.inner.state);
             st.broadcasters -= 1;
@@ -110,16 +97,12 @@ impl<T: Clone> Drop for Broadcaster<T> {
                 st.closed = true;
                 for slot in st.receivers.values_mut() {
                     slot.waiters.drain_into(|_, waiter| {
-                        actions.push(WakeAction {
-                            waker: waiter.waker,
-                            case: waiter.case,
-                            ok: false,
-                        });
+                        actions.push_select(waiter.waker, waiter.case, false);
                     });
                 }
             }
         }
-        run_wakes(actions);
+        actions.run();
     }
 }
 
@@ -170,7 +153,7 @@ impl<T: Clone> Broadcaster<T> {
     /// Broadcasts a value: overwrites the oldest ring slot (dropping it) and
     /// wakes every parked subscription.
     pub fn send(&self, value: T) {
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         {
             let mut st = lock(&self.inner.state);
             if st.closed {
@@ -181,15 +164,11 @@ impl<T: Clone> Broadcaster<T> {
             st.total += 1;
             for slot in st.receivers.values_mut() {
                 slot.waiters.drain_into(|_, waiter| {
-                    actions.push(WakeAction {
-                        waker: waiter.waker,
-                        case: waiter.case,
-                        ok: true,
-                    });
+                    actions.push_select(waiter.waker, waiter.case, true);
                 });
             }
         }
-        run_wakes(actions);
+        actions.run();
     }
 }
 
@@ -200,20 +179,16 @@ pub struct Subscription<T: Clone> {
 
 impl<T: Clone> Subscription<T> {
     fn detach(&mut self) {
-        let mut actions = Vec::new();
+        let mut actions = WakeList::new();
         {
             let mut st = lock(&self.inner.state);
             if let Some(mut slot) = st.receivers.remove(&self.rx_id) {
                 slot.waiters.drain_into(|_, waiter| {
-                    actions.push(WakeAction {
-                        waker: waiter.waker,
-                        case: waiter.case,
-                        ok: false,
-                    });
+                    actions.push_select(waiter.waker, waiter.case, false);
                 });
             }
         }
-        run_wakes(actions);
+        actions.run();
     }
 
     /// Non-blocking receive.

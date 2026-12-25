@@ -14,10 +14,20 @@ use std::time::Duration;
 
 use weaver_sync_core::lock;
 
+use crate::BlockingJob;
+
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
+/// One unit of work in the pool queue: either a boxed closure (the generic
+/// `spawn_blocking`/`spawn_detached` path) or a caller-owned shared job
+/// object (`BlockingHandle::spawn_job`, no extra boxing).
+enum PoolWork {
+    Closure(Job),
+    Shared(Arc<dyn BlockingJob>),
+}
+
 struct State {
-    queue: VecDeque<Job>,
+    queue: VecDeque<PoolWork>,
     threads: usize,
     idle: usize,
     shutdown: bool,
@@ -57,12 +67,20 @@ impl BlockingPool {
     }
 
     pub(crate) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        self.enqueue(PoolWork::Closure(Box::new(job)));
+    }
+
+    pub(crate) fn spawn_job(&self, job: Arc<dyn BlockingJob>) {
+        self.enqueue(PoolWork::Shared(job));
+    }
+
+    fn enqueue(&self, work: PoolWork) {
         let mut state = lock(&self.shared.state);
         if state.shutdown {
             // Runtime is shutting down: drop the job (and its captures).
             return;
         }
-        state.queue.push_back(Box::new(job));
+        state.queue.push_back(work);
 
         let need_thread = state.idle == 0 && state.threads < self.max_threads;
         if !need_thread {
@@ -137,9 +155,18 @@ fn worker_loop(shared: Arc<Shared>, keep_alive: Duration) {
             }
         };
 
-        // The job itself catches panics to report them to its JoinCell; this
-        // outer catch is just a safety net so the pool thread survives even a
-        // panic in a value's Drop.
-        let _ = panic::catch_unwind(AssertUnwindSafe(job));
+        // The job itself catches panics to report them to its JoinCell (or the
+        // waiting operation); this outer catch is just a safety net so the
+        // pool thread survives even a panic in a value's Drop.
+        match job {
+            PoolWork::Closure(job) => {
+                let _ = panic::catch_unwind(AssertUnwindSafe(job));
+            }
+            PoolWork::Shared(job) => {
+                if job.claim() {
+                    let _ = panic::catch_unwind(AssertUnwindSafe(move || job.run()));
+                }
+            }
+        }
     }
 }

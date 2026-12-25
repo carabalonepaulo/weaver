@@ -1,14 +1,14 @@
 //! Wait group: `add` before spawning work, `done` when it finishes; `wait`
 //! returns an [`Operation`] that completes when the count reaches zero.
 //!
-//! Lock-free: `count` is an `AtomicUsize` and waiters live in a
-//! [`WakeAllList`].
+//! `count` is an `AtomicUsize` and waiters live in a [`WakeAllList`] (reusable
+//! slot table).
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use weaver_sync_core::{Complete, Operation, WaiterNode, Waker, WakeAllList};
+use weaver_sync_core::{Complete, Operation, WaiterNode, WakeAllList, Waker};
 
 struct WaitGroupInner {
     count: AtomicUsize,
@@ -65,7 +65,7 @@ impl Default for WaitGroup {
 pub struct WaitGroupWait<'a> {
     inner: &'a WaitGroupInner,
     out: UnsafeCell<Option<()>>,
-    node: Option<Arc<WaiterNode>>,
+    node: Option<WaiterNode<'a>>,
 }
 
 impl Operation for WaitGroupWait<'_> {
@@ -90,7 +90,7 @@ impl Operation for WaitGroupWait<'_> {
             *self.out.get_mut() = Some(());
             return false;
         }
-        let node = self.inner.waiters.register(waker.clone(), case);
+        let mut node = self.inner.waiters.register(waker.clone(), case);
         // Re-check after publishing: `done` may have hit zero and woken
         // everyone before our push. Cancel the node and retry; if cancel fails
         // the node was claimed by the done wake (in flight).
@@ -113,7 +113,7 @@ impl Operation for WaitGroupWait<'_> {
     }
 
     fn unregister(&mut self) {
-        if let Some(node) = self.node.take() {
+        if let Some(mut node) = self.node.take() {
             let _ = node.cancel();
         }
     }

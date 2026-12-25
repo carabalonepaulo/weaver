@@ -11,15 +11,16 @@
 //! [`CancelToken::on_cancel`] (used by scopes to force-cancel their child
 //! tasks).
 //!
-//! Waiters are lock-free: `cancelled` is an `AtomicBool`, waiters live in a
-//! [`WakeAllList`]; only the rarely-touched descendant/callback registry stays
-//! behind a `Mutex`.
+//! `cancelled` is an `AtomicBool`; waiters live in a [`WakeAllList`] (a
+//! reusable slot table, so waiting/cancelling allocates nothing once warm).
+//! The rarely-touched descendant/callback registry stays behind its own
+//! `Mutex`.
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use weaver_sync_core::{Complete, Operation, WaiterNode, Waker, WakeAllList, lock};
+use weaver_sync_core::{Complete, Operation, WaiterNode, WakeAllList, Waker, lock};
 
 type Callback = Box<dyn FnOnce() + Send + 'static>;
 
@@ -62,20 +63,27 @@ impl CancelToken {
         if self.inner.cancelled.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut stack = vec![self.inner.clone()];
+        // Walk self and its descendants without allocating when there are no
+        // children (the common case): the work stack only grows on demand.
+        let mut stack: Vec<Arc<TokenInner>> = Vec::new();
+        let mut current = self.inner.clone();
         let mut first = true;
-        while let Some(token) = stack.pop() {
-            if !first {
-                if token.cancelled.swap(true, Ordering::AcqRel) {
-                    continue;
+        loop {
+            if !first && current.cancelled.swap(true, Ordering::AcqRel) {
+                match stack.pop() {
+                    Some(next) => {
+                        current = next;
+                        continue;
+                    }
+                    None => break,
                 }
             }
             first = false;
 
-            token.waiters.wake_all(true);
+            current.waiters.wake_all(true);
 
             let (callbacks, children) = {
-                let mut descendants = lock(&token.descendants);
+                let mut descendants = lock(&current.descendants);
                 let callbacks = std::mem::take(&mut descendants.callbacks);
                 let children = std::mem::take(&mut descendants.children);
                 let mut upgraded = Vec::with_capacity(children.len());
@@ -89,7 +97,13 @@ impl CancelToken {
             for callback in callbacks {
                 callback();
             }
-            stack.extend(children);
+            if !children.is_empty() {
+                stack.extend(children);
+            }
+            match stack.pop() {
+                Some(next) => current = next,
+                None => break,
+            }
         }
     }
 
@@ -158,7 +172,7 @@ impl Default for CancelToken {
 pub struct Cancelled<'a> {
     inner: &'a TokenInner,
     out: UnsafeCell<Option<()>>,
-    node: Option<Arc<WaiterNode>>,
+    node: Option<WaiterNode<'a>>,
 }
 
 impl Operation for Cancelled<'_> {
@@ -183,7 +197,7 @@ impl Operation for Cancelled<'_> {
             *self.out.get_mut() = Some(());
             return false;
         }
-        let node = self.inner.waiters.register(waker.clone(), case);
+        let mut node = self.inner.waiters.register(waker.clone(), case);
         // Re-check after publishing: cancel may have run wake_all before our
         // push. Cancel our node and retry; if cancel fails the node was already
         // claimed by the cancellation wake (in flight).
@@ -206,7 +220,7 @@ impl Operation for Cancelled<'_> {
     }
 
     fn unregister(&mut self) {
-        if let Some(node) = self.node.take() {
+        if let Some(mut node) = self.node.take() {
             let _ = node.cancel();
         }
     }
