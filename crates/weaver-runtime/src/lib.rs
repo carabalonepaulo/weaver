@@ -185,7 +185,6 @@ struct LocalPayload<F, R> {
     f: F,
     entry_task: Arc<Task>,
     entry_join: Arc<JoinCell<R>>,
-    token: CancelToken,
     on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
@@ -800,8 +799,8 @@ impl RuntimeInner {
         }
         task.cancel_requested.store(true, Ordering::Release);
 
-        // Cancel every open scope: its token cancels (propagating to
-        // descendants and waking cooperative waits) and its live children are
+        // Cancel every open scope: its token cancels (waking cooperative
+        // waits on clones of the scope token) and its live children are
         // force-cancelled. The parent task itself is only delivered the
         // cancellation once all its scopes have zero live children.
         for scope in self.active_scopes(task) {
@@ -845,9 +844,8 @@ impl RuntimeInner {
         F: FnOnce(&mut Context) -> R + Send + 'static,
         R: Send + 'static,
     {
-        let token = CancelToken::new();
         // SAFETY: 'static closure and result.
-        unsafe { self.spawn_task_raw(f, token, None, &mut |_| {}) }
+        unsafe { self.spawn_task_raw(f, None, &mut |_| {}) }
     }
 
     /// Core task creation with lifetime-erased closure/result.
@@ -860,7 +858,6 @@ impl RuntimeInner {
     unsafe fn spawn_task_raw<'a, F, R>(
         self: &Arc<Self>,
         f: F,
-        token: CancelToken,
         on_done: Option<Box<dyn FnOnce() + Send + 'a>>,
         on_created: &mut dyn FnMut(&Arc<Task>),
     ) -> JoinHandle<R>
@@ -891,7 +888,7 @@ impl RuntimeInner {
                 // coroutine is cancelled before starting, the closure itself is
                 // dropped and the guard still runs.
                 let _on_done = done_guard;
-                let mut ctx = Context::new(entry_task.clone(), coro_ctx, token);
+                let mut ctx = Context::new(entry_task.clone(), coro_ctx);
                 let value = f(&mut ctx);
                 drop(ctx);
                 // Publish the value; completion (done + wake) happens in
@@ -927,7 +924,6 @@ impl RuntimeInner {
     unsafe fn spawn_task_local_raw<F, R>(
         self: &Arc<Self>,
         f: F,
-        token: CancelToken,
         on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> JoinHandle<R>
     where
@@ -956,7 +952,6 @@ impl RuntimeInner {
             f,
             entry_task: task.clone(),
             entry_join: join.clone(),
-            token,
             on_done,
         });
         let raw = SendPtr(Box::into_raw(payload));
@@ -968,11 +963,10 @@ impl RuntimeInner {
                 f,
                 entry_task,
                 entry_join,
-                token,
                 on_done,
             } = *payload;
             let _on_done = DoneGuard(on_done);
-            let mut ctx = Context::new(entry_task, coro_ctx, token);
+            let mut ctx = Context::new(entry_task, coro_ctx);
             let value = f(&mut ctx);
             drop(ctx);
             entry_join.store(Ok(value));
@@ -1725,9 +1719,9 @@ impl Drop for ScopeGuard {
                 None => false,
             });
         }
-        // Propagate scope completion/cancellation to detached tasks that
-        // inherited the token; idempotent. The force-cancel callback is a
-        // no-op when no children are left.
+        // Cancel the scope token so code that explicitly captured it observes
+        // cancellation; idempotent. The force-cancel callback is a no-op when
+        // no children are left.
         self.data.cancel();
         if let Some(parent) = parent {
             self.data.rt.maybe_finish_cancel(&parent);
@@ -1779,7 +1773,6 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
             st.pending += 1;
         }
 
-        let token = self.data.token.child_token();
         let guard_data = self.data.clone();
         let on_done: Box<dyn FnOnce() + Send + 'scope> = Box::new(move || {
             drop(ScopeChildGuard { data: guard_data });
@@ -1798,7 +1791,7 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
         let handle = unsafe {
             self.data
                 .rt
-                .spawn_task_raw(f, token, Some(on_done), &mut on_created)
+                .spawn_task_raw(f, Some(on_done), &mut on_created)
         };
 
         if self.data.token.is_cancelled() {
@@ -1813,8 +1806,9 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
         }
     }
 
-    /// A clone of the scope's cancellation token (the ambient token of tasks
-    /// spawned in this scope).
+    /// A clone of the scope's cancellation token. It is cancelled when the
+    /// scope is cancelled or closes; capture it explicitly in a child task
+    /// that wants cooperative cancellation.
     pub fn token(&self) -> CancelToken {
         self.data.token.clone()
     }
@@ -1823,9 +1817,10 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
         self.data.token.is_cancelled()
     }
 
-    /// Cancels the scope: the token is cancelled (waking cooperative waits and
-    /// propagating to child tokens) and every live scoped child is
-    /// force-cancelled. The scope still waits for children to finish.
+    /// Cancels the scope: the scope token is cancelled (waking cooperative
+    /// waits and propagating to any child tokens created from it) and every
+    /// live scoped child is force-cancelled. The scope still waits for children
+    /// to finish.
     pub fn cancel(&self) {
         self.data.cancel();
     }
@@ -1900,31 +1895,26 @@ impl std::fmt::Debug for BlockingHandle {
 pub struct Context {
     task: Arc<Task>,
     coro_ctx: coro::Context,
-    /// Ambient cancellation token of the current task (child of the scope /
-    /// parent task token it was spawned under).
-    token: CancelToken,
 }
 
 impl Context {
-    fn new(task: Arc<Task>, coro_ctx: coro::Context, token: CancelToken) -> Context {
-        Context {
-            task,
-            coro_ctx,
-            token,
-        }
+    fn new(task: Arc<Task>, coro_ctx: coro::Context) -> Context {
+        Context { task, coro_ctx }
     }
 
     /// Spawns a detached task on the runtime. The closure is `Send + 'static`
-    /// and may run on any worker between suspensions. The child inherits a
-    /// child token of this task's ambient cancellation token.
+    /// and may run on any worker between suspensions.
+    ///
+    /// Tasks do not carry an ambient cancellation token: pass a
+    /// [`CancelToken`] explicitly to a task that should observe one (for
+    /// example the token of the enclosing [`Scope`]).
     pub fn spawn<F, R>(&mut self, f: F) -> JoinHandle<R>
     where
         F: FnOnce(&mut Context) -> R + Send + 'static,
         R: Send + 'static,
     {
-        let token = self.token.child_token();
         // SAFETY: 'static closure and result.
-        unsafe { self.task.rt.spawn_task_raw(f, token, None, &mut |_| {}) }
+        unsafe { self.task.rt.spawn_task_raw(f, None, &mut |_| {}) }
     }
 
     /// Runs a blocking closure (`FnOnce() -> R + Send + 'static`) on the
@@ -1957,19 +1947,8 @@ impl Context {
         F: FnOnce(&mut Context) -> R + 'static,
         R: 'static,
     {
-        let token = self.token.child_token();
         // SAFETY: pinned task; never rescheduled on another worker.
-        unsafe { self.task.rt.spawn_task_local_raw(f, token, None) }
-    }
-
-    /// A clone of the current task's ambient cancellation token.
-    pub fn cancellation_token(&self) -> CancelToken {
-        self.token.clone()
-    }
-
-    /// True when the ambient cancellation token was cancelled.
-    pub fn is_cancelled(&self) -> bool {
-        self.token.is_cancelled()
+        unsafe { self.task.rt.spawn_task_local_raw(f, None) }
     }
 
     /// Structured scope: `f` receives the [`Scope`] and the explicit
@@ -1987,7 +1966,7 @@ impl Context {
     {
         let data = Arc::new(ScopeData {
             rt: self.task.rt.clone(),
-            token: self.token.child_token(),
+            token: CancelToken::new(),
             parent: Arc::downgrade(&self.task),
             state: Mutex::new(ScopeState {
                 pending: 0,
@@ -1996,8 +1975,9 @@ impl Context {
             }),
         });
 
-        // Cancelling the scope token (explicitly, via a parent token, or when
-        // the scope guard closes) force-cancels its live children.
+        // Cancelling the scope token (explicitly, when the scope guard closes,
+        // or when the parent task is force-cancelled) force-cancels its live
+        // children.
         {
             let weak = Arc::downgrade(&data);
             data.token.on_cancel(move || {
@@ -2015,13 +1995,7 @@ impl Context {
             env: PhantomData,
         };
 
-        // Inside the scope closure the task's ambient token is the scope's
-        // token (a child of the previous ambient token), so `ctx.is_cancelled()`
-        // / `ctx.cancellation_token()` and detached children see scope
-        // cancellation.
-        let prev_token = std::mem::replace(&mut self.token, data.token.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&scope, self)));
-        self.token = prev_token;
 
         match result {
             Ok(value) => {

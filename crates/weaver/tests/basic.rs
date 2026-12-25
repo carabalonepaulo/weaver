@@ -906,11 +906,13 @@ fn parent_cancel_while_in_scope_drains_children_first() {
 }
 
 #[test]
-fn scope_token_cancel_reaches_detached_ambient_token() {
+fn scope_token_can_be_passed_explicitly_to_detached_task() {
     on1(|ctx: &mut Context| {
         let h = ctx.scope(|s, ctx| {
+            // Cooperative cancellation is explicit: the detached task only
+            // observes scope cancellation because it was handed the token.
+            let token = s.token();
             let h = ctx.spawn(move |ctx: &mut Context| {
-                let token = ctx.cancellation_token();
                 select!(ctx,
                     _ = token.cancelled() => { "detached-cancelled" }
                 )
@@ -919,6 +921,19 @@ fn scope_token_cancel_reaches_detached_ambient_token() {
             h
         });
         assert_eq!(h.join().wait(ctx).unwrap(), "detached-cancelled");
+    });
+}
+
+#[test]
+fn scope_exit_does_not_cancel_detached_task_without_token() {
+    on1(|ctx: &mut Context| {
+        let h = ctx.scope(|_s, ctx| {
+            ctx.spawn(|ctx: &mut Context| {
+                ctx.sleep(Duration::from_millis(10)).wait(ctx);
+                "ran-to-completion"
+            })
+        });
+        assert_eq!(h.join().wait(ctx).unwrap(), "ran-to-completion");
     });
 }
 

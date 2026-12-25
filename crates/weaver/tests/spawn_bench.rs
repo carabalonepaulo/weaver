@@ -72,7 +72,7 @@ fn spawn_bench() {
     });
     eprintln!("alloc/ctx.spawn: {per_spawn:.2}");
     assert!(
-        per_spawn <= 4.01,
+        per_spawn <= 3.01,
         "ctx.spawn allocation regression: {per_spawn:.2} per spawn"
     );
 
@@ -94,7 +94,7 @@ fn spawn_bench() {
     // migrate to worker pools on finish; one extra shell allocation is
     // expected in this one-at-a-time pattern.
     assert!(
-        per_root_spawn <= 5.01,
+        per_root_spawn <= 4.01,
         "runtime.spawn allocation regression: {per_root_spawn:.2} per spawn"
     );
 
