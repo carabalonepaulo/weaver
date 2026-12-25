@@ -482,9 +482,9 @@ impl TimerState {
     }
 
     fn slot_is_live(&self, key: &TimerKey) -> bool {
-        self.slots.get(key.index as usize).is_some_and(|slot| {
-            slot.generation == key.generation && slot.entry.is_some()
-        })
+        self.slots
+            .get(key.index as usize)
+            .is_some_and(|slot| slot.generation == key.generation && slot.entry.is_some())
     }
 
     /// Frees the occupied slot `index` and returns its entry.
@@ -682,10 +682,12 @@ impl RuntimeInner {
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
             let new = mask & !(1u64 << idx);
-            match self
-                .idle_mask
-                .compare_exchange_weak(mask, new, Ordering::AcqRel, Ordering::Acquire)
-            {
+            match self.idle_mask.compare_exchange_weak(
+                mask,
+                new,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => {
                     if let Some(unparker) = self.unparkers.get(idx) {
                         unparker.unpark();
@@ -724,17 +726,15 @@ impl RuntimeInner {
             // park timeout.
             self.unpark_one();
         }
-        TimerReg {
-            index,
-            generation,
-        }
+        TimerReg { index, generation }
     }
 
     fn cancel_timer(&self, reg: TimerReg) -> bool {
         let mut timers = lock(&self.timers);
-        let live = timers.slots.get(reg.index as usize).is_some_and(|slot| {
-            slot.generation == reg.generation && slot.entry.is_some()
-        });
+        let live = timers
+            .slots
+            .get(reg.index as usize)
+            .is_some_and(|slot| slot.generation == reg.generation && slot.entry.is_some());
         if live {
             let _ = timers.take_slot(reg.index);
         }
@@ -1005,7 +1005,11 @@ fn run_task(rt: &Arc<RuntimeInner>, task: &Arc<Task>) {
         let (phase, event, epoch) = unpack_state(s);
         if phase != Phase::Queued {
             // Stale queue entry (task already running/finished) — defensive.
-            debug_assert_eq!(phase, Phase::Queued, "worker popped task not in Queued phase");
+            debug_assert_eq!(
+                phase,
+                Phase::Queued,
+                "worker popped task not in Queued phase"
+            );
             if phase == Phase::Finished || phase != Phase::Queued {
                 return;
             }
@@ -1324,9 +1328,10 @@ impl<R> JoinCell<R> {
         }
         self.cv.notify_all();
         waiters.drain_into(|_, waiter| {
-            waiter
-                .waker
-                .wake(WakeEvent::Select { case: waiter.case, ok: true });
+            waiter.waker.wake(WakeEvent::Select {
+                case: waiter.case,
+                ok: true,
+            });
         });
     }
 
@@ -1343,9 +1348,10 @@ impl<R> JoinCell<R> {
         }
         self.cv.notify_all();
         waiters.drain_into(|_, waiter| {
-            waiter
-                .waker
-                .wake(WakeEvent::Select { case: waiter.case, ok: true });
+            waiter.waker.wake(WakeEvent::Select {
+                case: waiter.case,
+                ok: true,
+            });
         });
     }
 
@@ -1608,7 +1614,10 @@ impl ScopeData {
     fn force_cancel_children(&self) {
         let children: Vec<Arc<Task>> = {
             let st = lock(&self.state);
-            st.children.iter().filter_map(|weak| weak.upgrade()).collect()
+            st.children
+                .iter()
+                .filter_map(|weak| weak.upgrade())
+                .collect()
         };
         for child in children {
             self.rt.request_cancel(&child);
@@ -2068,7 +2077,9 @@ where
 /// Cloneable handle to the current runtime's blocking pool, for scheduling
 /// blocking work after the current task is gone.
 pub fn blocking_handle() -> BlockingHandle {
-    BlockingHandle { inner: current_rt() }
+    BlockingHandle {
+        inner: current_rt(),
+    }
 }
 
 /// Returns the operation that completes after `dur`:
@@ -2393,7 +2404,10 @@ impl RuntimeBuilder {
     }
 
     pub fn build(self) -> Runtime {
-        assert!(self.worker_threads > 0, "weaver: worker_threads must be > 0");
+        assert!(
+            self.worker_threads > 0,
+            "weaver: worker_threads must be > 0"
+        );
         assert!(
             self.worker_threads <= 64,
             "weaver: at most 64 worker threads are supported"
@@ -2416,7 +2430,9 @@ impl RuntimeBuilder {
         let inner = Arc::new(RuntimeInner {
             injector: InjectQueue::new(),
             stealers,
-            remote_injectors: (0..self.worker_threads).map(|_| InjectQueue::new()).collect(),
+            remote_injectors: (0..self.worker_threads)
+                .map(|_| InjectQueue::new())
+                .collect(),
             unparkers,
             idle_mask: AtomicU64::new(0),
             timers: Mutex::new(TimerState::new()),

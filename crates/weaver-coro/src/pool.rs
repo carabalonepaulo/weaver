@@ -8,7 +8,7 @@
 //! returns the physical pages to the OS while keeping the guard page armed
 //! (Linux).
 
-use crate::{Coro, Context, DEFAULT_STACK_COMMIT, DEFAULT_STACK_RESERVE, Entry, Error, State, sys};
+use crate::{Context, Coro, DEFAULT_STACK_COMMIT, DEFAULT_STACK_RESERVE, Entry, Error, State, sys};
 
 pub const DEFAULT_MAX_IDLE: usize = 256;
 

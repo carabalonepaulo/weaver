@@ -1,4 +1,4 @@
-﻿//! Readiness reactor backed by `polling`, with one dedicated driver thread.
+//! Readiness reactor backed by `polling`, with one dedicated driver thread.
 //!
 //! The driver thread blocks in `Poller::wait(None)`. Registrations are
 //! **per source** (raw fd/socket), because `polling`/`epoll`/`IOCP` allow only
@@ -186,8 +186,7 @@ fn reactor_loop(reactor: &'static Reactor) {
             }
         }
         for event in events.iter() {
-            let error_like =
-                event.is_err().unwrap_or(false) || event.is_interrupt();
+            let error_like = event.is_err().unwrap_or(false) || event.is_interrupt();
             reactor.handle_event(event.key, event.readable, event.writable, error_like);
         }
     }
@@ -245,11 +244,7 @@ impl Reactor {
             let was_in_poller = state.in_poller;
             let was_read_armed = state.read_armed;
             let was_write_armed = state.write_armed;
-            let entry = WaiterEntry {
-                id,
-                waker,
-                case,
-            };
+            let entry = WaiterEntry { id, waker, case };
             let first_armed = if writable {
                 state.write.push(entry);
                 let first = !was_write_armed;
@@ -506,9 +501,7 @@ impl<S: PollSource> Operation for Readiness<'_, S> {
     }
 
     fn take_output(&mut self) -> io::Result<()> {
-        self.out
-            .take()
-            .expect("readiness operation output missing")
+        self.out.take().expect("readiness operation output missing")
     }
 }
 

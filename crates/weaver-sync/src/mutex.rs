@@ -14,8 +14,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Mutex as StdMutex;
 
 use weaver_sync_core::{
-    Complete,
-    Deliver, Operation, WaitQueue, WaiterId, Waker, lock, wake_waiter,
+    Complete, Deliver, Operation, WaitQueue, WaiterId, Waker, lock, wake_waiter,
 };
 
 struct MutexWaiter {

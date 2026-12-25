@@ -201,8 +201,8 @@ fn select_basic_chan_and_timeout() {
             tx.send(7).wait().unwrap();
         });
         let out = select! {v = rx.recv() => { v.expect("value") }
-            _ = sleep(Duration::from_secs(5)) => { panic!("timeout fired instead") }
-};
+                    _ = sleep(Duration::from_secs(5)) => { panic!("timeout fired instead") }
+        };
         p.join().wait().unwrap();
         out
     });
@@ -214,8 +214,8 @@ fn select_timeout_fires() {
     let hit = on1(|| {
         let (tx, rx) = unbounded::<i32>();
         let out = select! {_v = rx.recv() => { "chan" }
-            _ = sleep(Duration::from_millis(5)) => { "timeout" }
-};
+                    _ = sleep(Duration::from_millis(5)) => { "timeout" }
+        };
         drop(tx);
         out
     });
@@ -235,9 +235,9 @@ fn select_cancel_beats_slow_chan() {
             }
         });
         let which = select! {_v = rx.recv() => { "chan" }
-            _ = token.cancelled() => { "cancel" }
-            _ = sleep(Duration::from_secs(5)) => { "timeout" }
-};
+                    _ = token.cancelled() => { "cancel" }
+                    _ = sleep(Duration::from_secs(5)) => { "timeout" }
+        };
         drop(tx);
         which
     });
@@ -259,15 +259,15 @@ fn select_two_sends_one_turn() {
             let mut x = 0;
             let mut y = 0;
             let i1 = select! {v = rx_a.recv() => { x = v.unwrap(); 0 }
-                v = rx_b.recv() => { y = v.unwrap(); 1 }
-};
+                            v = rx_b.recv() => { y = v.unwrap(); 1 }
+            };
             assert_eq!(i1, 0);
             assert_eq!(x, 10);
             let _ = y;
             tx_ready.send(true).wait().unwrap();
 
             let z = select! {v = rx_c.recv() => { v.unwrap() }
-};
+            };
             assert_eq!(z, 42);
         });
 
@@ -302,8 +302,8 @@ fn select_send_op_on_bounded_chan() {
         // the parked sender's value into the buffer and wakes it. The losing
         // send operation is dropped along with its value.
         let which = select! {_ = tx.send(3) => { "send" }
-            v = rx.recv() => { assert_eq!(v, Some(1)); "recv" }
-};
+                    v = rx.recv() => { assert_eq!(v, Some(1)); "recv" }
+        };
         assert_eq!(which, "recv");
 
         h.join().wait().unwrap();
@@ -329,8 +329,8 @@ fn select_lock_op_and_join_op() {
 
         // The mutex is held, so the lock arm cannot win: sleep fires.
         let timed_out = select! {g2 = m.lock() => { let _ = g2; false }
-            _ = sleep(Duration::from_millis(5)) => { true }
-};
+                    _ = sleep(Duration::from_millis(5)) => { true }
+        };
         assert!(timed_out);
         drop(g);
         h.join().wait().unwrap();
@@ -340,8 +340,8 @@ fn select_lock_op_and_join_op() {
         let h2 = spawn(|| 7);
         yield_now();
         let v = select! {r = h2.join() => { r.unwrap() }
-            _ = sleep(Duration::from_secs(5)) => { panic!("timeout") }
-};
+                    _ = sleep(Duration::from_secs(5)) => { panic!("timeout") }
+        };
         assert_eq!(v, 7);
     });
 }
@@ -378,7 +378,7 @@ fn oneshot_select_branch() {
             tx.send(5).unwrap();
         });
         let v = select! {r = rx.recv() => { r.expect("value") }
-};
+        };
         assert_eq!(v, 5);
         h.join().wait().unwrap();
     });
@@ -429,8 +429,8 @@ fn signal_lockfree_waiter_churn_and_compaction() {
         // when the timeout arm wins; periodic compaction must reclaim them.
         for _ in 0..4 {
             let _ = select! {_ = sig.wait() => { "signal" }
-                _ = sleep(Duration::from_millis(1)) => { "timeout" }
-};
+                            _ = sleep(Duration::from_millis(1)) => { "timeout" }
+            };
         }
         // The signal still works after the churn.
         let (tx_ready, rx_ready) = unbounded::<()>();
@@ -542,8 +542,8 @@ fn semaphore_acquire_branch_cancel() {
         let s = sem.clone();
         let w = spawn(move || {
             let which = select! {p = s.acquire() => { let _p: Permit<'_> = p; "acquired" }
-                _ = t.cancelled() => { "cancelled" }
-};
+                            _ = t.cancelled() => { "cancelled" }
+            };
             which
         });
         yield_now();
@@ -577,7 +577,7 @@ fn broadcaster_lag_fanout_and_late_join() {
         let rx3 = bc.subscribe();
         let s = spawn(move || {
             let (v, missed) = select! {r = rx3.recv() => { r.expect("value") }
-};
+            };
             (v, missed)
         });
         yield_now();
@@ -903,7 +903,7 @@ fn user_token_can_be_passed_explicitly_to_detached_task() {
             // detached task observes it only because it was handed the token.
             let h = spawn(move || {
                 select! {_ = task_token.cancelled() => { "detached-cancelled" }
-}
+                }
             });
             s.cancel();
             token.cancel();
@@ -996,10 +996,7 @@ fn join_many_and_join_any() {
         let (idx, res) = join_any(&mut handles).unwrap();
         assert_eq!((idx, res.unwrap()), (0, 0));
         assert_eq!(handles.len(), 3);
-        let mut rest: Vec<i64> = join_many(handles)
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
+        let mut rest: Vec<i64> = join_many(handles).into_iter().map(|r| r.unwrap()).collect();
         rest.sort();
         assert_eq!(rest, vec![1, 2, 3]);
 

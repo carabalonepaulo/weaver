@@ -83,9 +83,7 @@ fn bench_spawn_empty(workers: usize, n: usize) {
         let mut done = 0;
         while done < n {
             let k = 256.min(n - done);
-            let handles: Vec<_> = (0..k)
-                .map(|_| spawn(|| {}))
-                .collect();
+            let handles: Vec<_> = (0..k).map(|_| spawn(|| {})).collect();
             let results = join_many(handles);
             assert!(results.iter().all(|r| r.is_ok()));
             done += k;
@@ -186,7 +184,12 @@ fn bench_chan_burst(workers: usize, n: usize) {
         consumer.join().wait().unwrap();
         start.elapsed()
     });
-    report(&format!("chan unbounded burst (w={workers})"), n, elapsed, "msgs");
+    report(
+        &format!("chan unbounded burst (w={workers})"),
+        n,
+        elapsed,
+        "msgs",
+    );
 }
 
 fn bench_lockfree_burst(workers: usize, n: usize) {

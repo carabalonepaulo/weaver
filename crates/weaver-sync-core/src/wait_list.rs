@@ -241,9 +241,7 @@ mod tests {
         assert_eq!(list.slot_count(), 1, "one slot reused for every waiter");
 
         // Keep all 64 handles alive so they are concurrently registered.
-        let _nodes: Vec<_> = (0..64)
-            .map(|i| list.register(waker(&counter), i))
-            .collect();
+        let _nodes: Vec<_> = (0..64).map(|i| list.register(waker(&counter), i)).collect();
         assert!(!list.is_empty());
         assert_eq!(list.slot_count(), 64);
         list.wake_all(true);

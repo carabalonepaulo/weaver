@@ -3,8 +3,8 @@
 //
 //   cargo run --release -p weaver --example read_dir [path]
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use weaver::io::fs;
 use weaver::prelude::*;

@@ -34,7 +34,11 @@ fn with_options() -> Result<u32, &'static str> {
     let a = spawn(|| 1u32);
     let b = spawn(|| 2u32);
     let total = a.join().wait().unwrap() + b.join().wait().unwrap();
-    if total == 3 { Ok(total) } else { Err("bad sum") }
+    if total == 3 {
+        Ok(total)
+    } else {
+        Err("bad sum")
+    }
 }
 
 #[weaver::main(crate = "weaver")]

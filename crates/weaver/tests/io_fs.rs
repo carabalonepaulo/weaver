@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use weaver::io::fs;
@@ -27,12 +27,12 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 fn spawn_blocking_returns_value_and_reports_panic() {
     on1(|| {
         let v = spawn_blocking(|| {
-                std::thread::sleep(Duration::from_millis(5));
-                42
-            })
-            .join()
-            .wait()
-            .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            42
+        })
+        .join()
+        .wait()
+        .unwrap();
         assert_eq!(v, 42);
 
         let err = spawn_blocking(|| -> i32 { panic!("block boom") })
@@ -51,8 +51,8 @@ fn spawn_blocking_select_with_timeout() {
             7
         });
         let which = select! {v = h.join() => { format!("done {:?}", v.map(|x| x).unwrap()) }
-            _ = sleep(Duration::from_millis(5)) => { "timeout".to_string() }
-};
+                    _ = sleep(Duration::from_millis(5)) => { "timeout".to_string() }
+        };
         assert_eq!(which, "timeout");
     });
 }
@@ -70,11 +70,11 @@ fn spawn_blocking_cancel_while_waiting() {
             let d = done.clone();
             let target = spawn(move || {
                 let _ = spawn_blocking(move || {
-                        std::thread::sleep(Duration::from_millis(40));
-                        d.fetch_add(1, Ordering::SeqCst);
-                    })
-                    .join()
-                    .wait();
+                    std::thread::sleep(Duration::from_millis(40));
+                    d.fetch_add(1, Ordering::SeqCst);
+                })
+                .join()
+                .wait();
             });
             sleep(Duration::from_millis(10)).wait();
             target.cancel();
@@ -102,14 +102,8 @@ fn fs_roundtrip_and_metadata() {
             fs::create_dir_all(&dir).wait().unwrap();
             let file = dir.join("hello.txt");
             fs::write(&file, b"hello world").wait().unwrap();
-            assert_eq!(
-                fs::read(&file).wait().unwrap(),
-                b"hello world"
-            );
-            assert_eq!(
-                fs::read_to_string(&file).wait().unwrap(),
-                "hello world"
-            );
+            assert_eq!(fs::read(&file).wait().unwrap(), b"hello world");
+            assert_eq!(fs::read_to_string(&file).wait().unwrap(), "hello world");
             assert!(fs::try_exists(&file).wait().unwrap());
 
             let meta = fs::metadata(&file).wait().unwrap();
@@ -198,22 +192,22 @@ fn fs_select_read_succeeds_and_timeout_zero_wins() {
             fs::write(&file, b"payload").wait().unwrap();
 
             let got = select! {r = fs::read(&file) => { r.unwrap() }
-                _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
-};
+                            _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
+            };
             assert_eq!(got, b"payload");
 
             // Timeout arm already ready wins before the lazy read arm is
             // ever registered; no blocking job is submitted.
             let timed_out = select! {_r = fs::read(&file) => { false }
-                _ = sleep(Duration::ZERO) => { true }
-};
+                            _ = sleep(Duration::ZERO) => { true }
+            };
             assert!(timed_out);
 
             // Same for a write arm: an unregistered lazy op has no effect.
             let lazy_file = dir.join("lazy.txt");
             let timed_out = select! {_w = fs::write(&lazy_file, b"nope") => { false }
-                _ = sleep(Duration::ZERO) => { true }
-};
+                            _ = sleep(Duration::ZERO) => { true }
+            };
             assert!(timed_out);
             assert!(!lazy_file.exists());
 
@@ -221,8 +215,8 @@ fn fs_select_read_succeeds_and_timeout_zero_wins() {
             let f = fs::open(&file).wait().unwrap();
             let mut buf = [0u8; 7];
             let n = select! {n = f.read(&mut buf) => { n.unwrap() }
-                _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
-};
+                            _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
+            };
             assert_eq!(n, 7);
             assert_eq!(&buf, b"payload");
         }
@@ -255,8 +249,8 @@ fn fs_dropped_op_skips_unclaimed_job() {
             // still queued; the worker must skip the closure when claimed
             // later fails its CAS Pending -> Claimed.
             let timed_out = select! {_w = fs::write(&file, b"nope") => { false }
-                _ = sleep(Duration::from_millis(10)) => { true }
-};
+                            _ = sleep(Duration::from_millis(10)) => { true }
+            };
             assert!(timed_out);
             busy.join().wait().unwrap();
 

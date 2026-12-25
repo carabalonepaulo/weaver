@@ -97,8 +97,8 @@ fn fs_saturated_pool_cancels_queued_jobs() {
             for i in 0..12u32 {
                 let file = dir.join(format!("queued-{i}.txt"));
                 let timed_out = select! {_w = fs::write(&file, b"nope") => { false }
-                    _ = sleep(Duration::from_millis(2)) => { true }
-};
+                                    _ = sleep(Duration::from_millis(2)) => { true }
+                };
                 assert!(timed_out, "queue timeout should win while the pool is busy");
             }
 
@@ -171,16 +171,13 @@ fn select_tokens_and_scope_shutdown_stress() {
                 let _ = round;
                 loop {
                     let _ = select! {_ = sleep(Duration::from_millis(2)) => {}
-                        _ = sleep(Duration::from_millis(3)) => {}
-};
+                                            _ = sleep(Duration::from_millis(3)) => {}
+                    };
                 }
             });
             yield_now();
             task.cancel();
-            assert!(matches!(
-                task.join().wait(),
-                Err(JoinError::Cancelled)
-            ));
+            assert!(matches!(task.join().wait(), Err(JoinError::Cancelled)));
         }
 
         // Scoped children cancelled/dropped under load drain cleanly.
@@ -189,8 +186,8 @@ fn select_tokens_and_scope_shutdown_stress() {
                 for i in 0..6u32 {
                     scope.spawn(move || {
                         let _ = select! {_ = sleep(Duration::from_millis((i % 3) as u64 + 1)) => {}
-                            _ = sleep(Duration::from_millis(50)) => {}
-};
+                                                    _ = sleep(Duration::from_millis(50)) => {}
+                        };
                         round + i
                     });
                 }

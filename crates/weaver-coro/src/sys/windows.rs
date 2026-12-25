@@ -190,8 +190,13 @@ pub fn stack_create(reserve: usize, commit: usize) -> Result<Stack, crate::Error
         }
 
         let guard_page = initial_limit - PAGE_SIZE;
-        if VirtualAlloc(guard_page as *mut _, PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD)
-            .is_null()
+        if VirtualAlloc(
+            guard_page as *mut _,
+            PAGE_SIZE,
+            MEM_COMMIT,
+            PAGE_READWRITE | PAGE_GUARD,
+        )
+        .is_null()
         {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
             return Err(crate::Error::OutOfMemory);

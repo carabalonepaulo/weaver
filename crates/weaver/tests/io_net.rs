@@ -1,4 +1,4 @@
-﻿use std::sync::Arc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use weaver::io::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
@@ -14,7 +14,10 @@ fn tcp_echo_single_worker() {
 
         let server = spawn(move || {
             let (stream, peer) = listener.accept().wait().unwrap();
-            assert_eq!(peer.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            assert_eq!(
+                peer.ip(),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            );
             let mut buf = [0u8; 4];
             stream.read_exact(&mut buf).unwrap();
             assert_eq!(&buf, b"ping");
@@ -95,8 +98,8 @@ fn tcp_select_readiness_timeout_then_ready() {
 
         // Nothing pending: readiness select times out.
         let timed_out = select! {_r = listener.readable() => { false }
-            _ = sleep(Duration::from_millis(15)) => { true }
-};
+                    _ = sleep(Duration::from_millis(15)) => { true }
+        };
         assert!(timed_out);
 
         // A connection arrives after a delay: readiness arm wins.
@@ -106,8 +109,8 @@ fn tcp_select_readiness_timeout_then_ready() {
         });
 
         let ready = select! {r = listener.readable() => { r.unwrap(); true }
-            _ = sleep(Duration::from_secs(5)) => { false }
-};
+                    _ = sleep(Duration::from_secs(5)) => { false }
+        };
         assert!(ready);
         let (stream, _) = listener.accept().wait().unwrap();
         stream.shutdown(Shutdown::Both).unwrap();
@@ -232,9 +235,9 @@ fn tcp_select_between_two_streams() {
             _c2.write_all(b"z").unwrap();
         });
         let which = select! {_ = s1.readable() => { 0usize }
-            _ = s2.readable() => { 1usize }
-            _ = sleep(Duration::from_secs(5)) => { 2usize }
-};
+                    _ = s2.readable() => { 1usize }
+                    _ = sleep(Duration::from_secs(5)) => { 2usize }
+        };
         assert_eq!(which, 1);
         let mut buf = [0u8; 1];
         s2.read_exact(&mut buf).unwrap();
@@ -257,9 +260,9 @@ fn tcp_select_readable_and_writable_same_stream() {
         // Both arms wait on the same socket; the socket is writable, so the
         // writable arm must win (no poller AlreadyExists error).
         let which = select! {_ = server.readable() => { 0usize }
-            _ = server.writable() => { 1usize }
-            _ = sleep(Duration::from_secs(5)) => { 2usize }
-};
+                    _ = server.writable() => { 1usize }
+                    _ = sleep(Duration::from_secs(5)) => { 2usize }
+        };
         assert_eq!(which, 1);
 
         drop(client);
@@ -390,8 +393,8 @@ fn tcp_select_read_op_and_body_uses_buf() {
 
         let mut buf = [0u8; 4];
         let timed_out = select! {_n = server.read(&mut buf) => { false }
-            _ = sleep(Duration::from_millis(10)) => { true }
-};
+                    _ = sleep(Duration::from_millis(10)) => { true }
+        };
         assert!(timed_out);
         assert_eq!(&buf, &[0u8; 4]);
 
@@ -400,11 +403,11 @@ fn tcp_select_read_op_and_body_uses_buf() {
             client.write_all(b"ping").unwrap();
         });
         let got: Vec<u8> = select! {n = server.read(&mut buf) => {
-                let n = n.unwrap();
-                buf[..n].to_vec()
-            }
-            _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
-};
+                        let n = n.unwrap();
+                        buf[..n].to_vec()
+                    }
+                    _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
+        };
         assert_eq!(got, b"ping");
         writer.join().wait().unwrap();
     });
@@ -421,8 +424,8 @@ fn tcp_select_accept_op() {
             TcpStream::connect(addr).unwrap()
         });
         let (stream, _peer) = select! {r = listener.accept() => { r.unwrap() }
-            _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
-};
+                    _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
+        };
         let client = connector.join().wait().unwrap();
         client.write_all(b"hello").unwrap();
         let mut buf = [0u8; 5];
@@ -441,8 +444,8 @@ fn tcp_write_op_in_select() {
         let (server, _) = listener.accept().wait().unwrap();
 
         let n = select! {n = client.write(b"hello") => { n.unwrap() }
-            _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
-};
+                    _ = sleep(Duration::from_secs(5)) => { panic!("unexpected timeout") }
+        };
         assert_eq!(n, 5);
         let mut buf = [0u8; 5];
         server.read_exact(&mut buf).unwrap();
@@ -468,18 +471,14 @@ fn tcp_read_exact_with_cancel_stops_on_token() {
             })
         };
         let mut buf = [0u8; 4];
-        let err = server
-            .read_exact_with_cancel(&mut buf, &token)
-            .unwrap_err();
+        let err = server.read_exact_with_cancel(&mut buf, &token).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
         canceller.join().wait().unwrap();
 
         // Already-cancelled token: write_all_with_cancel returns immediately.
         let token2 = CancelToken::new();
         token2.cancel();
-        let err = client
-            .write_all_with_cancel(b"abc", &token2)
-            .unwrap_err();
+        let err = client.write_all_with_cancel(b"abc", &token2).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     });
 }

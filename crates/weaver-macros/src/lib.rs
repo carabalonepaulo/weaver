@@ -122,9 +122,7 @@ fn expand(input: ItemFn, args: MainArgs) -> syn::Result<proc_macro2::TokenStream
         ));
     }
 
-    let krate: Path = args
-        .krate
-        .unwrap_or_else(|| syn::parse_quote!(::weaver));
+    let krate: Path = args.krate.unwrap_or_else(|| syn::parse_quote!(::weaver));
     let name = &sig.ident;
     let vis = &input.vis;
     let output = &sig.output;

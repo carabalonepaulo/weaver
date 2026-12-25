@@ -5,8 +5,8 @@
 //! slot table).
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use weaver_sync_core::{Complete, Operation, WaiterNode, WakeAllList, Waker};
 

@@ -144,12 +144,11 @@ impl<W: FsWork> BlockingJob for FsJob<W> {
         let Some(work) = (unsafe { (*self.work.get()).take() }) else {
             return;
         };
-        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            work.run()
-        })) {
-            Ok(result) => Ok(result),
-            Err(payload) => Err(payload),
-        };
+        let outcome =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work.run())) {
+                Ok(result) => Ok(result),
+                Err(payload) => Err(payload),
+            };
         // SAFETY: single writer; the result is only read after `DONE`.
         unsafe {
             *self.slot.get() = Some(outcome);
@@ -216,12 +215,9 @@ impl<D: FsDescriptor> Drop for JobOp<D> {
         // Best effort: an unclaimed job is skipped by the pool worker; a
         // claimed one finishes and its result is dropped with the job.
         if let Some(job) = &self.job {
-            let _ = job.phase.compare_exchange(
-                PENDING,
-                CANCELED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            let _ =
+                job.phase
+                    .compare_exchange(PENDING, CANCELED, Ordering::AcqRel, Ordering::Acquire);
         }
     }
 }
@@ -364,7 +360,10 @@ impl File {
 
     /// Operation that writes all of `buf`; the bytes are copied into the job
     /// only when the operation registers (parks).
-    pub fn write_all<'a>(&self, buf: &'a [u8]) -> impl Operation<Output = io::Result<()>> + use<'a> {
+    pub fn write_all<'a>(
+        &self,
+        buf: &'a [u8],
+    ) -> impl Operation<Output = io::Result<()>> + use<'a> {
         let inner = self.inner.clone();
         job_op(self.handle.clone(), move |_| {
             let data = buf.to_vec();
@@ -568,9 +567,7 @@ impl OpenOptions {
 // Free functions
 // ---------------------------------------------------------------------------
 
-pub fn open<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<File>> + use<P> {
+pub fn open<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<File>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |handle| {
         let handle = handle.clone();
@@ -581,9 +578,7 @@ pub fn open<P: AsRef<Path>>(
     })
 }
 
-pub fn create<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<File>> + use<P> {
+pub fn create<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<File>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |handle| {
         let handle = handle.clone();
@@ -594,9 +589,7 @@ pub fn create<P: AsRef<Path>>(
     })
 }
 
-pub fn read<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<Vec<u8>>> + use<P> {
+pub fn read<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<Vec<u8>>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::read(path))
@@ -625,9 +618,7 @@ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(
     })
 }
 
-pub fn metadata<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<Metadata>> + use<P> {
+pub fn metadata<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<Metadata>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::metadata(path))
@@ -643,13 +634,9 @@ pub fn symlink_metadata<P: AsRef<Path>>(
     })
 }
 
-pub fn try_exists<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<bool>> + use<P> {
+pub fn try_exists<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<bool>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(blocking_handle(), move |_| {
-        FnJob(move || path.try_exists())
-    })
+    job_op(blocking_handle(), move |_| FnJob(move || path.try_exists()))
 }
 
 pub fn canonicalize<P: AsRef<Path>>(
@@ -661,54 +648,42 @@ pub fn canonicalize<P: AsRef<Path>>(
     })
 }
 
-pub fn read_link<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<PathBuf>> + use<P> {
+pub fn read_link<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<PathBuf>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::read_link(path))
     })
 }
 
-pub fn create_dir<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<()>> + use<P> {
+pub fn create_dir<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::create_dir(path))
     })
 }
 
-pub fn create_dir_all<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<()>> + use<P> {
+pub fn create_dir_all<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::create_dir_all(path))
     })
 }
 
-pub fn remove_file<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<()>> + use<P> {
+pub fn remove_file<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::remove_file(path))
     })
 }
 
-pub fn remove_dir<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<()>> + use<P> {
+pub fn remove_dir<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::remove_dir(path))
     })
 }
 
-pub fn remove_dir_all<P: AsRef<Path>>(
-    path: P,
-) -> impl Operation<Output = io::Result<()>> + use<P> {
+pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
     job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::remove_dir_all(path))

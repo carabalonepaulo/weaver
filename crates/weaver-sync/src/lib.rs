@@ -23,8 +23,8 @@ mod signal;
 mod wait_group;
 
 pub use broadcaster::{BroadcastRecv, Broadcaster, Subscription};
-pub use cancel::{Cancelled, CancelToken};
-pub use chan::{Recv, Receiver, Send, SendError, Sender, bounded, unbounded};
+pub use cancel::{CancelToken, Cancelled};
+pub use chan::{Receiver, Recv, Send, SendError, Sender, bounded, unbounded};
 pub use mutex::{Lock, Mutex, MutexGuard};
 pub use oneshot::{OneShotReceiver, OneShotRecv, OneShotSender, oneshot};
 pub use semaphore::{Acquire, Permit, Semaphore};

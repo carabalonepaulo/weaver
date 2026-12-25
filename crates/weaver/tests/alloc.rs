@@ -189,9 +189,9 @@ fn steady_state_operations_do_not_allocate() {
         let n = measure(|| {
             for _ in 0..100 {
                 let out = select! {r = file.read(&mut buf) => { let _ = r; 0u8 }
-                    _ = file.write(&data) => { 1u8 }
-                    _ = sleep(Duration::ZERO) => { 2u8 }
-};
+                                    _ = file.write(&data) => { 1u8 }
+                                    _ = sleep(Duration::ZERO) => { 2u8 }
+                };
                 assert_eq!(out, 2);
             }
         });
@@ -238,7 +238,11 @@ fn steady_state_operations_do_not_allocate() {
         // * 100 for 100 `CancelToken::new()` (one inner Arc each, none for cancel).
         // * 2 per submitted fs op (one shared job Arc + one payload buffer).
         let expected = if label.starts_with("CancelToken::new") || label.starts_with("fs file.") {
-            if label.starts_with("CancelToken::new") { 100 } else { 400 }
+            if label.starts_with("CancelToken::new") {
+                100
+            } else {
+                400
+            }
         } else {
             0
         };

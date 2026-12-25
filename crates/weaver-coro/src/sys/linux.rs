@@ -106,8 +106,8 @@ pub unsafe fn fxrstor_state(p: *const u8) {
 
 #[derive(Clone, Copy)]
 pub struct Stack {
-    pub base: usize,          // start of the mapping
-    pub top: usize,           // base + reserve
+    pub base: usize, // start of the mapping
+    pub top: usize,  // base + reserve
     pub reserve: usize,
     pub initial_limit: usize, // first usable page (above the guard)
 }
@@ -169,13 +169,7 @@ pub fn stack_destroy(stack: Stack) {
 pub fn stack_reset(stack: &Stack, _grown_limit: usize) -> Result<(), crate::Error> {
     let len = stack.top - stack.initial_limit;
     if len > 0 {
-        let rc = unsafe {
-            libc::madvise(
-                stack.initial_limit as *mut _,
-                len,
-                libc::MADV_DONTNEED,
-            )
-        };
+        let rc = unsafe { libc::madvise(stack.initial_limit as *mut _, len, libc::MADV_DONTNEED) };
         if rc != 0 {
             return Err(crate::Error::OutOfMemory);
         }

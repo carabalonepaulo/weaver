@@ -8,8 +8,8 @@
 //! `AtomicBool`.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use weaver_sync_core::{Complete, Operation, WaiterNode, WakeAllList, Waker};
 

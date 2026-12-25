@@ -45,9 +45,6 @@ fn ticker_loop_cancellable() {
         });
         sleep(Duration::from_millis(18)).wait();
         worker.cancel();
-        assert!(matches!(
-            worker.join().wait(),
-            Err(JoinError::Cancelled)
-        ));
+        assert!(matches!(worker.join().wait(), Err(JoinError::Cancelled)));
     });
 }

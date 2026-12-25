@@ -23,8 +23,8 @@
 //! not part of this prototype.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use crossbeam_queue::SegQueue;
 use weaver_sync_core::{Complete, Operation, Waker, wake_waiter};

@@ -18,14 +18,8 @@ pub struct Ticker {
 
 impl Ticker {
     pub fn new(period: Duration) -> Ticker {
-        assert!(
-            !period.is_zero(),
-            "weaver: Ticker period must be non-zero"
-        );
-        Ticker {
-            period,
-            next: None,
-        }
+        assert!(!period.is_zero(), "weaver: Ticker period must be non-zero");
+        Ticker { period, next: None }
     }
 
     pub fn period(&self) -> Duration {

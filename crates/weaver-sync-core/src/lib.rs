@@ -24,7 +24,7 @@ mod wait_list;
 mod wake_list;
 
 pub use completion::{Claimable, Completion};
-pub use wait_list::{WakeAllList, WaiterNode};
+pub use wait_list::{WaiterNode, WakeAllList};
 pub use wake_list::WakeList;
 
 use std::collections::VecDeque;

@@ -63,21 +63,21 @@
 
 pub use weaver_coro as coro;
 pub use weaver_io as io;
+pub use weaver_macros::main;
 pub use weaver_runtime::{
     BlockingHandle, Join, JoinError, JoinHandle, OperationExt, Runtime, RuntimeBuilder, Scope,
     ScopedJoinHandle, Sleep, blocking_handle, join_any, join_many, scope, sleep, spawn,
     spawn_blocking, spawn_local, yield_now,
 };
-pub use weaver_macros::main;
 pub use weaver_sync as sync;
 pub use weaver_sync_core as sync_core;
 pub use weaver_sync_core::{Complete, Operation};
 
 pub use weaver_sync::{
-    Acquire, BroadcastRecv, Broadcaster, Cancelled, CancelToken, Closed, Lock, Mutex,
-    MutexGuard, OneShotRecv, OneShotReceiver, OneShotSender, Permit, Recv, Receiver, Send,
-    SendError, Sender, Semaphore, Signal, SignalWait, Subscription, WaitGroup, WaitGroupWait,
-    bounded, oneshot, unbounded,
+    Acquire, BroadcastRecv, Broadcaster, CancelToken, Cancelled, Closed, Lock, Mutex, MutexGuard,
+    OneShotReceiver, OneShotRecv, OneShotSender, Permit, Receiver, Recv, Semaphore, Send,
+    SendError, Sender, Signal, SignalWait, Subscription, WaitGroup, WaitGroupWait, bounded,
+    oneshot, unbounded,
 };
 
 /// Common imports.
@@ -88,8 +88,8 @@ pub mod prelude {
         yield_now,
     };
     pub use weaver_sync::{
-        Broadcaster, CancelToken, Closed, Mutex, Semaphore, Signal, WaitGroup, bounded,
-        oneshot, unbounded,
+        Broadcaster, CancelToken, Closed, Mutex, Semaphore, Signal, WaitGroup, bounded, oneshot,
+        unbounded,
     };
     pub use weaver_sync_core::{Complete, Operation};
 }

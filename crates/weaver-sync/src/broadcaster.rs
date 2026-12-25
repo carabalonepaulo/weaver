@@ -14,9 +14,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use weaver_sync_core::{
-    Complete, Operation, WaitQueue, WaiterId, WakeList, Waker, lock,
-};
+use weaver_sync_core::{Complete, Operation, WaitQueue, WaiterId, WakeList, Waker, lock};
 
 use crate::Closed;
 

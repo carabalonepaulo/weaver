@@ -23,7 +23,5 @@ mod reactor;
 mod ticker;
 
 pub use fs::{DirEntry, File, FileRead, OpenOptions};
-pub use net::{
-    Accept, Read, RecvFrom, SendTo, Shutdown, TcpListener, TcpStream, UdpSocket, Write,
-};
+pub use net::{Accept, Read, RecvFrom, SendTo, Shutdown, TcpListener, TcpStream, UdpSocket, Write};
 pub use ticker::Ticker;

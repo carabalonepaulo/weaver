@@ -16,9 +16,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use weaver_sync_core::{
-    Complete, Deliver, Operation, WaitQueue, WaiterId, WakeList, Waker, lock,
-};
+use weaver_sync_core::{Complete, Deliver, Operation, WaitQueue, WaiterId, WakeList, Waker, lock};
 
 struct RecvWaiter<T> {
     waker: Waker,
@@ -252,11 +250,7 @@ impl<T> Operation for Send<'_, T> {
         }
         let mut st = lock(&self.inner.state);
         let full = st.cap.is_some_and(|cap| st.items.len() >= cap);
-        if st.send_closed
-            || st.recv_closed
-            || !full
-            || !st.recv_waiters.is_empty()
-        {
+        if st.send_closed || st.recv_closed || !full || !st.recv_waiters.is_empty() {
             // Condition changed during registration: retry the try pass.
             return false;
         }

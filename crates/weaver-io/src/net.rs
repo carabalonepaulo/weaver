@@ -1,4 +1,4 @@
-﻿//! Non-blocking sockets driven by the `polling` reactor, exposed as
+//! Non-blocking sockets driven by the `polling` reactor, exposed as
 //! single-syscall `Operation`s.
 //!
 //! Operation-first: `listener.accept()`, `stream.read(&mut buf)`,
@@ -53,10 +53,7 @@ fn cancelled_error() -> io::Error {
 }
 
 fn eof_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        "failed to fill whole buffer",
-    )
+    io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer")
 }
 
 fn write_zero_error() -> io::Error {
@@ -325,11 +322,7 @@ impl TcpStream {
     /// `read_exact` with cooperative cancellation: each step races the read
     /// operation against `cancel.cancelled()`; returns `ErrorKind::Interrupted`
     /// when the token is cancelled (bytes already read stay in `buf`).
-    pub fn read_exact_with_cancel(
-        &self,
-        buf: &mut [u8],
-        cancel: &CancelToken,
-    ) -> io::Result<()> {
+    pub fn read_exact_with_cancel(&self, buf: &mut [u8], cancel: &CancelToken) -> io::Result<()> {
         let mut off = 0;
         while off < buf.len() {
             if cancel.is_cancelled() {
@@ -362,11 +355,7 @@ impl TcpStream {
     /// `write_all` with cooperative cancellation: each step races the write
     /// operation against `cancel.cancelled()`. Bytes already written are not
     /// rolled back.
-    pub fn write_all_with_cancel(
-        &self,
-        buf: &[u8],
-        cancel: &CancelToken,
-    ) -> io::Result<()> {
+    pub fn write_all_with_cancel(&self, buf: &[u8], cancel: &CancelToken) -> io::Result<()> {
         let mut off = 0;
         while off < buf.len() {
             if cancel.is_cancelled() {
@@ -611,9 +600,7 @@ impl Operation for RecvFrom<'_, '_> {
     }
 
     fn take_output(&mut self) -> io::Result<(usize, SocketAddr)> {
-        self.out
-            .take()
-            .expect("recv_from operation output missing")
+        self.out.take().expect("recv_from operation output missing")
     }
 }
 

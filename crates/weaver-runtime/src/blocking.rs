@@ -47,7 +47,11 @@ pub(crate) struct BlockingPool {
 }
 
 impl BlockingPool {
-    pub(crate) fn new(max_threads: usize, keep_alive: Duration, name: &'static str) -> BlockingPool {
+    pub(crate) fn new(
+        max_threads: usize,
+        keep_alive: Duration,
+        name: &'static str,
+    ) -> BlockingPool {
         let max_threads = max_threads.max(1);
         BlockingPool {
             shared: Arc::new(Shared {
