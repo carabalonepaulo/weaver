@@ -909,13 +909,13 @@ fn parent_cancel_while_in_scope_drains_children_first() {
 fn user_token_can_be_passed_explicitly_to_detached_task() {
     on1(|ctx: &mut Context| {
         let token = CancelToken::new();
-        let child_token = token.clone();
+        let task_token = token.clone();
         let h = ctx.scope(|s, ctx| {
             // Cooperative cancellation is user-owned and explicit: the
             // detached task observes it only because it was handed the token.
             let h = ctx.spawn(move |ctx: &mut Context| {
                 select!(ctx,
-                    _ = child_token.cancelled() => { "detached-cancelled" }
+                    _ = task_token.cancelled() => { "detached-cancelled" }
                 )
             });
             s.cancel();

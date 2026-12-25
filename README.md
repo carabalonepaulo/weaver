@@ -104,9 +104,10 @@ let result = select!(ctx,
 
 ### Cancellation and scopes
 
-- **`CancelToken`**: cooperative cancellation with parent/child hierarchy.
-  `token.cancel()` wakes current and future `token.cancelled()` waiters and
-  propagates to child tokens. It is raced with an operation using `select!`.
+- **`CancelToken`**: cooperative cancellation flag (a direct user-owned
+  handle, no hierarchy). `token.cancel()` wakes current and future
+  `token.cancelled()` waiters. Race it with an operation using `select!`; to
+  observe two cancellation sources, race two `token.cancelled()` arms.
 - **Forced cancellation**: `JoinHandle::cancel()` (and `ScopedJoinHandle::cancel`)
   resumes the target task with a forced unwind, even if it is parked; drops run
   normally. Dropping a suspended coroutine cancels it as well.
@@ -141,7 +142,7 @@ let result = select!(ctx,
 | `Semaphore` | Counting semaphore; `acquire()` returns a `Permit` released on drop. |
 | `Mutex<T>` | Blocking mutex; `lock()` returns a guard whose `Drop` releases the lock. |
 | `WaitGroup` | Counter with `add(n)`, `done()` and a `wait()` operation. |
-| `CancelToken` | Cancellation flag with hierarchy and reusable wake-all waiters. |
+| `CancelToken` | Cooperative cancellation flag (`cancel`/`is_cancelled`/`cancelled()`) with reusable wake-all waiters. |
 
 ## IO
 

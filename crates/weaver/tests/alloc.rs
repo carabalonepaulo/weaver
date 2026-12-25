@@ -218,7 +218,7 @@ fn steady_state_operations_do_not_allocate() {
         drop(file);
         let _ = std::fs::remove_file(&path);
 
-        // ---- CancelToken::cancel without descendants ----------------------
+        // ---- CancelToken::new + cancel (no waiters) -----------------------
         let n = measure(|| {
             for _ in 0..100 {
                 let token = CancelToken::new();
