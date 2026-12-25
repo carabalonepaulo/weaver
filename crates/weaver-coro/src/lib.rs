@@ -140,31 +140,40 @@ pub fn in_coroutine() -> bool {
 /// Returns null when called outside a coroutine or when the coroutine has no
 /// user data set. Runtimes use this to attach their per-task state to the
 /// coroutine, so it follows the coroutine across thread migrations.
+#[inline(never)]
 pub fn current_user_data() -> *mut () {
-    let co = current();
-    if co.is_null() {
-        ptr::null_mut()
-    } else {
-        // SAFETY: `co` is the coroutine currently running on this thread; only
-        // the running coroutine (or its owner while it is suspended) touches
-        // the slot, and the TLS lookup above is refreshed across switches.
-        unsafe { *(*co).user_data.get() }
-    }
+    // Keep the TLS access in this non-inlined helper (same reason as
+    // `current`): callers may suspend and resume on another thread, so the
+    // thread-local address must be looked up afresh on every call.
+    CURRENT.with(|cell| {
+        let co = cell.get();
+        if co.is_null() {
+            ptr::null_mut()
+        } else {
+            // SAFETY: `co` is the coroutine currently running on this thread;
+            // only the running coroutine (or its owner while suspended) touches
+            // the slot.
+            unsafe { *(*co).user_data.get() }
+        }
+    })
 }
 
 /// Sets the current coroutine's opaque runtime data slot.
 ///
 /// Panics when called outside a coroutine. Intended for the runtime driving
 /// the coroutine; the slot is cleared when the shell is reused from a pool.
+#[inline(never)]
 pub fn set_current_user_data(data: *mut ()) {
-    let co = current();
-    if co.is_null() {
-        panic!("weaver-coro: set_current_user_data called outside a coroutine");
-    }
-    // SAFETY: see `current_user_data`.
-    unsafe {
-        *(*co).user_data.get() = data;
-    }
+    CURRENT.with(|cell| {
+        let co = cell.get();
+        if co.is_null() {
+            panic!("weaver-coro: set_current_user_data called outside a coroutine");
+        }
+        // SAFETY: see `current_user_data`.
+        unsafe {
+            *(*co).user_data.get() = data;
+        }
+    });
 }
 
 /// True when a panic payload is weaver's private forced-cancellation payload.

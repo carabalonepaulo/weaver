@@ -2000,6 +2000,7 @@ fn current_task_arc() -> Arc<Task> {
 /// Low-level runtime/facade helper; applications use [`OperationExt::wait`].
 /// Panics when called outside a weaver task.
 #[doc(hidden)]
+#[inline]
 pub fn wait_current<O: Operation>(op: O) -> O::Output {
     let ptr = current_ctx_ptr();
     // SAFETY: Context is private and never exposed to user code, so no other
@@ -2009,6 +2010,7 @@ pub fn wait_current<O: Operation>(op: O) -> O::Output {
 
 /// Runs the select engine using the current task's park capability.
 #[doc(hidden)]
+#[inline]
 pub fn select_current(arms: &mut [&mut dyn weaver_sync_core::OperationDyn]) -> usize {
     let ptr = current_ctx_ptr();
     // SAFETY: see `wait_current`.
@@ -2024,6 +2026,7 @@ pub trait OperationExt: Operation + Sized {
     /// example a blocking call from `Drop` during a panic or forced
     /// cancellation) is not supported and aborts via the coroutine unwinding
     /// guard.
+    #[inline]
     fn wait(self) -> Self::Output {
         wait_current(self)
     }
