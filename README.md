@@ -110,13 +110,12 @@ let result = select!(ctx,
 - **Forced cancellation**: `JoinHandle::cancel()` (and `ScopedJoinHandle::cancel`)
   resumes the target task with a forced unwind, even if it is parked; drops run
   normally. Dropping a suspended coroutine cancels it as well.
-- Tasks don't carry an implicit cancellation token. Create a `CancelToken`
-  (or use `scope.token()`) and pass it explicitly to tasks/operations that
-  should observe cooperative cancellation.
+- Tasks and scopes don't carry an implicit cancellation token. Cooperative
+  cancellation is user-owned: create a `CancelToken`, pass it explicitly to
+  tasks/operations that should observe it, and cancel it yourself.
 - **Scopes**: `ctx.scope(|scope, ctx| { ... })` creates child tasks that may
   borrow from the scope's environment. The scope waits for all children before
-  returning and cancels/drains them if the parent is cancelled or panics;
-  `scope.token()` is cancelled when it cancels or closes.
+  returning and force-cancels/drains them if the parent is cancelled or panics.
 - `join_many(ctx, handles)` waits for every handle in order;
   `join_any(ctx, &mut handles)` waits for the first one and removes it from the
   vector.

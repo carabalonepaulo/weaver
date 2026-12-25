@@ -98,11 +98,44 @@ fn spawn_bench() {
         "runtime.spawn allocation regression: {per_root_spawn:.2} per spawn"
     );
 
+    // ---- Allocations per ctx.scope (empty scope) --------------------------
+    let per_scope = rt.block_on(|ctx: &mut Context| {
+        for _ in 0..64 {
+            ctx.scope(|_s, _ctx| {});
+        }
+        const N: usize = 1000;
+        let mut total = 0usize;
+        for _ in 0..N {
+            let before = allocs();
+            ctx.scope(|_s, _ctx| {});
+            total += allocs() - before;
+        }
+        total as f64 / N as f64
+    });
+    eprintln!("alloc/ctx.scope (empty): {per_scope:.2}");
+    assert!(
+        per_scope <= 1.01,
+        "ctx.scope allocation regression: {per_scope:.2} per scope"
+    );
+
     // Timings below use a single-worker runtime for the sequential/batch
     // cases so coroutine stacks are recycled by the same worker that acquires
     // them (the measurement is spawn/join/scheduler overhead, not OS stack
     // creation).
     let rt1 = Runtime::builder().worker_threads(1).build();
+
+    // ---- Timing: empty scope create/close (1 worker) ----------------------
+    let scope_ns = rt1.block_on(|ctx: &mut Context| {
+        for _ in 0..1_000 {
+            ctx.scope(|_s, _ctx| {});
+        }
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            ctx.scope(|_s, _ctx| {});
+        }
+        start.elapsed().as_nanos() as f64 / 100_000.0
+    });
+    eprintln!("empty ctx.scope (1 worker): {scope_ns:.0} ns/scope");
 
     // ---- Timing: sequential spawn + join (one task at a time) ------------
     const SEQ: usize = 20_000;

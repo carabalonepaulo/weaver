@@ -7,14 +7,12 @@
 //!
 //! Child tokens ([`CancelToken::child_token`]) are cancelled when their
 //! parent is cancelled, but cancelling a child does not cancel its parent or
-//! siblings. Cancelling a token also runs callbacks registered with
-//! [`CancelToken::on_cancel`] (used by scopes to force-cancel their child
-//! tasks).
+//! siblings. Tokens are pure user-owned cooperative cancellation handles:
+//! nothing in the runtime or primitives observes them implicitly.
 //!
 //! `cancelled` is an `AtomicBool`; waiters live in a [`WakeAllList`] (a
 //! reusable slot table, so waiting/cancelling allocates nothing once warm).
-//! The rarely-touched descendant/callback registry stays behind its own
-//! `Mutex`.
+//! The rarely-touched child-token registry stays behind its own `Mutex`.
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,11 +20,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use weaver_sync_core::{Complete, Operation, WaiterNode, WakeAllList, Waker, lock};
 
-type Callback = Box<dyn FnOnce() + Send + 'static>;
-
 struct Descendants {
     children: Vec<Weak<TokenInner>>,
-    callbacks: Vec<Callback>,
     /// Next child count at which dead weak references are pruned. Doubling
     /// this after each prune keeps the amortized cost O(1) per spawned child
     /// while bounding the memory held by long-lived parents.
@@ -45,7 +40,6 @@ fn new_inner() -> Arc<TokenInner> {
         waiters: WakeAllList::new(),
         descendants: Mutex::new(Descendants {
             children: Vec::new(),
-            callbacks: Vec::new(),
             prune_at: 64,
         }),
     })
@@ -62,7 +56,7 @@ impl CancelToken {
     }
 
     /// Triggers the token (and all its descendants): wakes every current and
-    /// future waiter and runs cancellation callbacks. Idempotent.
+    /// future waiter. Idempotent.
     pub fn cancel(&self) {
         // Only one canceller propagates; waiters of self are woken here.
         if self.inner.cancelled.swap(true, Ordering::AcqRel) {
@@ -87,9 +81,8 @@ impl CancelToken {
 
             current.waiters.wake_all(true);
 
-            let (callbacks, children) = {
+            let children = {
                 let mut descendants = lock(&current.descendants);
-                let callbacks = std::mem::take(&mut descendants.callbacks);
                 let children = std::mem::take(&mut descendants.children);
                 descendants.prune_at = 64;
                 let mut upgraded = Vec::with_capacity(children.len());
@@ -98,11 +91,8 @@ impl CancelToken {
                         upgraded.push(child);
                     }
                 }
-                (callbacks, upgraded)
+                upgraded
             };
-            for callback in callbacks {
-                callback();
-            }
             if !children.is_empty() {
                 stack.extend(children);
             }
@@ -139,26 +129,6 @@ impl CancelToken {
             child.cancelled.store(true, Ordering::Release);
         }
         CancelToken { inner: child }
-    }
-
-    /// Registers a callback run once when the token is cancelled (immediately
-    /// if it already is). Used by the runtime's scopes to force-cancel child
-    /// tasks; not meant as a general user API.
-    #[doc(hidden)]
-    pub fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) {
-        let mut callback = Some(Box::new(callback) as Callback);
-        let run_now = {
-            let mut descendants = lock(&self.inner.descendants);
-            if self.inner.cancelled.load(Ordering::Acquire) {
-                true
-            } else {
-                descendants.callbacks.push(callback.take().expect("callback"));
-                false
-            }
-        };
-        if run_now {
-            callback.take().expect("callback")();
-        }
     }
 
     /// Returns the operation that completes when the token is cancelled

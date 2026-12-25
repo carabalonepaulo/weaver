@@ -28,7 +28,6 @@ use crossbeam_deque::{Steal, Stealer, Worker as DequeWorker};
 use parking::{Parker, Unparker};
 use weaver_coro as coro;
 use weaver_coro::{Coro, Outcome};
-use weaver_sync::CancelToken;
 use weaver_sync_core::{
     Complete, Operation, Park, ParkAction, WaitQueue, WaiterId, Wake, WakeEvent, WakeList, Waker,
     lock, wake_waiter,
@@ -1570,7 +1569,9 @@ struct ScopeState {
 
 struct ScopeData {
     rt: Arc<RuntimeInner>,
-    token: CancelToken,
+    /// Set once the scope is cancelled (explicitly, by the parent being
+    /// force-cancelled, or when a panic drains the scope).
+    cancelled: AtomicBool,
     parent: Weak<Task>,
     state: Mutex<ScopeState>,
 }
@@ -1581,7 +1582,13 @@ impl ScopeData {
     }
 
     fn cancel(&self) {
-        self.token.cancel();
+        // Idempotent: the first canceller force-cancels all live scoped
+        // children; later callers (or children spawned concurrently and
+        // checked by `Scope::spawn`) only observe `cancelled`.
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.force_cancel_children();
     }
 
     fn force_cancel_children(&self) {
@@ -1719,10 +1726,9 @@ impl Drop for ScopeGuard {
                 None => false,
             });
         }
-        // Cancel the scope token so code that explicitly captured it observes
-        // cancellation; idempotent. The force-cancel callback is a no-op when
-        // no children are left.
-        self.data.cancel();
+        // Children are drained before the guard drops on every path (the
+        // panic/cancel paths cancel them explicitly), so there is nothing to
+        // cancel here; just let a deferred parent cancellation proceed.
         if let Some(parent) = parent {
             self.data.rt.maybe_finish_cancel(&parent);
         }
@@ -1794,7 +1800,7 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
                 .spawn_task_raw(f, Some(on_done), &mut on_created)
         };
 
-        if self.data.token.is_cancelled() {
+        if self.data.cancelled.load(Ordering::Acquire) {
             if let Some(task) = handle.task() {
                 self.data.rt.request_cancel(&task);
             }
@@ -1806,21 +1812,16 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
         }
     }
 
-    /// A clone of the scope's cancellation token. It is cancelled when the
-    /// scope is cancelled or closes; capture it explicitly in a child task
-    /// that wants cooperative cancellation.
-    pub fn token(&self) -> CancelToken {
-        self.data.token.clone()
-    }
-
+    /// True once the scope has been cancelled.
     pub fn is_cancelled(&self) -> bool {
-        self.data.token.is_cancelled()
+        self.data.cancelled.load(Ordering::Acquire)
     }
 
-    /// Cancels the scope: the scope token is cancelled (waking cooperative
-    /// waits and propagating to any child tokens created from it) and every
-    /// live scoped child is force-cancelled. The scope still waits for children
-    /// to finish.
+    /// Cancels the scope: every live scoped child is force-cancelled (forced
+    /// unwind at its next suspension point). The scope still waits for
+    /// children to finish. Cooperative cancellation is user-owned: pass a
+    /// [`weaver_sync::CancelToken`] explicitly to any task that should observe
+    /// cancellation cooperatively.
     pub fn cancel(&self) {
         self.data.cancel();
     }
@@ -1905,9 +1906,9 @@ impl Context {
     /// Spawns a detached task on the runtime. The closure is `Send + 'static`
     /// and may run on any worker between suspensions.
     ///
-    /// Tasks do not carry an ambient cancellation token: pass a
-    /// [`CancelToken`] explicitly to a task that should observe one (for
-    /// example the token of the enclosing [`Scope`]).
+    /// There is no implicit cancellation token: create a
+    /// [`weaver_sync::CancelToken`] and pass it explicitly to a task that
+    /// should observe cooperative cancellation.
     pub fn spawn<F, R>(&mut self, f: F) -> JoinHandle<R>
     where
         F: FnOnce(&mut Context) -> R + Send + 'static,
@@ -1966,7 +1967,7 @@ impl Context {
     {
         let data = Arc::new(ScopeData {
             rt: self.task.rt.clone(),
-            token: CancelToken::new(),
+            cancelled: AtomicBool::new(false),
             parent: Arc::downgrade(&self.task),
             state: Mutex::new(ScopeState {
                 pending: 0,
@@ -1974,18 +1975,6 @@ impl Context {
                 waiters: WaitQueue::new(),
             }),
         });
-
-        // Cancelling the scope token (explicitly, when the scope guard closes,
-        // or when the parent task is force-cancelled) force-cancels its live
-        // children.
-        {
-            let weak = Arc::downgrade(&data);
-            data.token.on_cancel(move || {
-                if let Some(scope) = weak.upgrade() {
-                    scope.force_cancel_children();
-                }
-            });
-        }
 
         lock(&self.task.scopes).push(Arc::downgrade(&data));
         let guard = ScopeGuard { data: data.clone() };
