@@ -8,7 +8,7 @@
 //! returns the physical pages to the OS while keeping the guard page armed
 //! (Linux).
 
-use crate::{Coro, Context, DEFAULT_STACK_COMMIT, DEFAULT_STACK_RESERVE, Error, State, sys};
+use crate::{Coro, Context, DEFAULT_STACK_COMMIT, DEFAULT_STACK_RESERVE, Entry, Error, State, sys};
 
 pub const DEFAULT_MAX_IDLE: usize = 256;
 
@@ -31,7 +31,8 @@ impl Default for PoolOptions {
 }
 
 pub struct Pool {
-    free: Vec<sys::Stack>,
+    /// Idle coroutine shells (each with its stack already reset and attached).
+    free: Vec<Box<Coro>>,
     active: usize,
     opts: PoolOptions,
 }
@@ -62,25 +63,37 @@ impl Pool {
     where
         F: FnOnce(Context) + Send + 'static,
     {
-        let stack = match self.free.pop() {
-            Some(stack) => stack,
-            None => sys::stack_create(self.opts.stack_reserve, self.opts.stack_commit)?,
-        };
-        self.active += 1;
-        Ok(Coro::from_stack(stack, f))
+        self.acquire_entry(Box::new(f))
     }
 
-    /// Releases a dead coroutine, recycling its stack.
+    /// Acquires a coroutine for an already-boxed entry closure. When an idle
+    /// shell is available it is reused directly (no `Box<Coro>` allocation)
+    /// and the entry is stored without a second boxing pass.
+    pub fn acquire_entry(&mut self, entry: Entry) -> Result<Box<Coro>, Error> {
+        let mut coro = match self.free.pop() {
+            Some(coro) => coro,
+            None => {
+                let stack = sys::stack_create(self.opts.stack_reserve, self.opts.stack_commit)?;
+                Box::new(Coro::empty(Some(stack)))
+            }
+        };
+        coro.reset(entry);
+        self.active += 1;
+        Ok(coro)
+    }
+
+    /// Releases a dead coroutine, recycling its shell and stack.
     ///
-    /// Returns [`Error::InvalidState`] for a coroutine that is not dead (or
-    /// that was already released, or does not belong to a pool acquire); the
-    /// coroutine is left untouched in the failure case.
-    pub fn release(&mut self, coro: &mut Coro) -> Result<(), Error> {
+    /// Returns the error together with the coroutine for a coroutine that is
+    /// not dead (or that does not belong to a pool acquire); the coroutine is
+    /// left untouched in the failure case.
+    pub fn release(&mut self, coro: Box<Coro>) -> Result<(), (Error, Box<Coro>)> {
         if coro.status() != State::Dead || self.active == 0 {
-            return Err(Error::InvalidState);
+            return Err((Error::InvalidState, coro));
         }
+        let mut coro = coro;
         let Some(stack) = coro.take_stack() else {
-            return Err(Error::InvalidState);
+            return Err((Error::InvalidState, coro));
         };
 
         self.active -= 1;
@@ -92,13 +105,15 @@ impl Pool {
 
         match sys::stack_reset(&stack, coro.ctx_limit()) {
             Ok(()) => {
-                self.free.push(stack);
+                coro.put_stack(stack);
+                coro.clear_for_pool();
+                self.free.push(coro);
                 Ok(())
             }
             Err(err) => {
                 // The stack is no longer reusable; free it rather than leak.
                 sys::stack_destroy(stack);
-                Err(err)
+                Err((err, coro))
             }
         }
     }
@@ -118,8 +133,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        for stack in self.free.drain(..) {
-            sys::stack_destroy(stack);
-        }
+        // Each pooled shell owns its stack; dropping the shell destroys it.
+        self.free.clear();
     }
 }

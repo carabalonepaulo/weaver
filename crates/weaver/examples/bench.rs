@@ -46,9 +46,9 @@ fn bench_coro_pool(n: usize) {
     });
     let start = Instant::now();
     for _ in 0..n {
-        let mut co = pool.acquire(|_ctx: CoroContext| {}).unwrap();
+        let co = pool.acquire(|_ctx: CoroContext| {}).unwrap();
         assert_eq!(co.resume(), Ok(raw::State::Dead));
-        assert!(pool.release(&mut co).is_ok());
+        assert!(pool.release(co).is_ok());
     }
     report("coro pool acquire+run+release", n, start.elapsed(), "coros");
 }

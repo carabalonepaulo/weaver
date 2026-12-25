@@ -96,7 +96,8 @@ impl fmt::Debug for Outcome {
 /// never escapes to the caller and never triggers the panic hook.
 struct CancelPayload;
 
-type Entry = Box<dyn FnOnce(Context) + Send + 'static>;
+/// Boxed coroutine entry closure (see [`Pool::acquire_entry`]).
+pub type Entry = Box<dyn FnOnce(Context) + Send + 'static>;
 
 thread_local! {
     /// Coroutine currently running on this thread (null on the root stack).
@@ -209,35 +210,63 @@ impl Coro {
         F: FnOnce(Context) + Send + 'static,
     {
         let stack = sys::stack_create(opts.stack_reserve, opts.stack_commit)?;
-        Ok(Coro::from_stack(stack, f))
+        Ok(Coro::from_stack_entry(stack, Box::new(f)))
     }
 
-    pub(crate) fn from_stack<F>(stack: sys::Stack, f: F) -> Box<Coro>
-    where
-        F: FnOnce(Context) + Send + 'static,
-    {
-        let coro = Box::new(Coro {
+    pub(crate) fn from_stack_entry(stack: sys::Stack, entry: Entry) -> Box<Coro> {
+        let mut coro = Box::new(Coro::empty(Some(stack)));
+        coro.reset(entry);
+        coro
+    }
+
+    /// Constructs a reusable coroutine shell with no entry yet. The caller
+    /// must call [`Coro::reset`] before resuming it.
+    pub(crate) fn empty(stack: Option<sys::Stack>) -> Coro {
+        Coro {
             ctx: UnsafeCell::new(sys::Ctx::ZERO),
             prev: UnsafeCell::new(ptr::null_mut()),
-            stack: Some(stack),
-            entry: UnsafeCell::new(Some(Box::new(f))),
-            state: UnsafeCell::new(State::Suspended),
+            stack,
+            entry: UnsafeCell::new(None),
+            state: UnsafeCell::new(State::Dead),
             cancel_pending: UnsafeCell::new(false),
             outcome: UnsafeCell::new(None),
-        });
+        }
+    }
 
-        let co_ptr: *mut Coro = (&*coro) as *const Coro as *mut Coro;
+    /// Reinitializes a coroutine shell for a new entry closure. Used when a
+    /// pooled `Box<Coro>` shell is reused.
+    pub(crate) fn reset(&mut self, entry: Entry) {
+        let stack = self.stack.expect("coroutine reset without a stack");
+        *self.ctx.get_mut() = sys::Ctx::ZERO;
+        *self.prev.get_mut() = ptr::null_mut();
+        *self.entry.get_mut() = Some(entry);
+        *self.state.get_mut() = State::Suspended;
+        *self.cancel_pending.get_mut() = false;
+        *self.outcome.get_mut() = None;
+
+        let co_ptr: *mut Coro = self as *mut Coro;
         let stack_copy = stack;
         let tramp: extern "C" fn(*mut Coro) -> ! = trampoline;
         unsafe {
             sys::init_ctx(
-                &mut *coro.ctx.get(),
+                &mut *self.ctx.get(),
                 &stack_copy,
                 tramp as usize,
                 co_ptr as *mut core::ffi::c_void,
             );
         }
-        coro
+    }
+
+    /// Clears per-run state before the shell is parked in a pool.
+    pub(crate) fn clear_for_pool(&mut self) {
+        *self.entry.get_mut() = None;
+        *self.outcome.get_mut() = None;
+        *self.cancel_pending.get_mut() = false;
+    }
+
+    pub(crate) fn put_stack(&mut self, stack: sys::Stack) {
+        debug_assert!(self.stack.is_none());
+        self.stack = Some(stack);
     }
 
     pub fn status(&self) -> State {

@@ -302,7 +302,7 @@ fn pool_reuse() {
     });
 
     let r = runs.clone();
-    let mut co = pool
+    let co = pool
         .acquire(move |mut ctx: Context| {
             r.fetch_add(1, ORD);
             ctx.suspend();
@@ -312,19 +312,23 @@ fn pool_reuse() {
     assert_eq!(pool.active_count(), 1);
 
     assert_eq!(co.resume(), Ok(State::Suspended));
-    // A suspended coroutine is not releasable.
-    assert_eq!(pool.release(&mut co), Err(Error::InvalidState));
+    // A suspended coroutine is not releasable; it comes back untouched.
+    let co = match pool.release(co) {
+        Ok(()) => panic!("suspended coroutine was released"),
+        Err((err, co)) => {
+            assert_eq!(err, Error::InvalidState);
+            co
+        }
+    };
     assert_eq!(pool.active_count(), 1);
 
     assert_eq!(co.resume(), Ok(State::Dead));
-    assert_eq!(pool.release(&mut co), Ok(()));
+    assert!(pool.release(co).is_ok());
     assert_eq!(pool.active_count(), 0);
     assert_eq!(pool.idle_count(), 1);
-    // Releasing twice is rejected.
-    assert_eq!(pool.release(&mut co), Err(Error::InvalidState));
 
     let r2 = runs.clone();
-    let mut co2 = pool
+    let co2 = pool
         .acquire(move |mut ctx: Context| {
             r2.fetch_add(1, ORD);
             ctx.suspend();
@@ -336,10 +340,29 @@ fn pool_reuse() {
 
     assert_eq!(co2.resume(), Ok(State::Suspended));
     assert_eq!(co2.resume(), Ok(State::Dead));
-    assert_eq!(pool.release(&mut co2), Ok(()));
+    assert!(pool.release(co2).is_ok());
     assert_eq!(runs.load(ORD), 22);
     assert_eq!(pool.active_count(), 0);
     assert_eq!(pool.idle_count(), 1);
+}
+
+#[test]
+fn pool_reuses_coro_shell_allocation() {
+    let mut pool = Pool::new(PoolOptions {
+        stack_reserve: 64 * 1024,
+        stack_commit: 4096,
+        max_idle: 4,
+    });
+    let co = pool.acquire(|_ctx: Context| {}).unwrap();
+    let addr = (&*co) as *const Coro as usize;
+    assert_eq!(co.resume(), Ok(State::Dead));
+    assert!(pool.release(co).is_ok());
+
+    let co2 = pool.acquire(|_ctx: Context| {}).unwrap();
+    let addr2 = (&*co2) as *const Coro as usize;
+    assert_eq!(addr, addr2, "Coro shell must be recycled");
+    assert_eq!(co2.resume(), Ok(State::Dead));
+    assert!(pool.release(co2).is_ok());
 }
 
 #[test]
@@ -357,8 +380,8 @@ fn pool_cap() {
     for co in &mut cos {
         assert_eq!(co.resume(), Ok(State::Dead));
     }
-    for co in &mut cos {
-        assert_eq!(pool.release(co), Ok(()));
+    for co in cos.drain(..) {
+        assert!(pool.release(co).is_ok());
     }
 
     assert_eq!(pool.active_count(), 0);
@@ -371,9 +394,9 @@ fn pool_no_cache_when_max_idle_zero() {
         max_idle: 0,
         ..PoolOptions::default()
     });
-    let mut co = pool.acquire(|_ctx: Context| {}).unwrap();
+    let co = pool.acquire(|_ctx: Context| {}).unwrap();
     assert_eq!(co.resume(), Ok(State::Dead));
-    assert_eq!(pool.release(&mut co), Ok(()));
+    assert!(pool.release(co).is_ok());
     assert_eq!(pool.idle_count(), 0);
 }
 
@@ -385,7 +408,7 @@ fn pool_growth_and_reset() {
         max_idle: 64,
     });
 
-    let mut co = pool
+    let co = pool
         .acquire(move |mut ctx: Context| {
             core::hint::black_box(consume_stack(1));
             ctx.suspend();
@@ -395,10 +418,10 @@ fn pool_growth_and_reset() {
 
     assert_eq!(co.resume(), Ok(State::Suspended));
     assert_eq!(co.resume(), Ok(State::Dead));
-    assert_eq!(pool.release(&mut co), Ok(()));
+    assert!(pool.release(co).is_ok());
 
     // Reuse after the reset; the frame must run again without stale state.
-    let mut co2 = pool
+    let co2 = pool
         .acquire(move |mut ctx: Context| {
             core::hint::black_box(consume_stack(3));
             ctx.suspend();
@@ -407,7 +430,7 @@ fn pool_growth_and_reset() {
         .unwrap();
     assert_eq!(co2.resume(), Ok(State::Suspended));
     assert_eq!(co2.resume(), Ok(State::Dead));
-    assert_eq!(pool.release(&mut co2), Ok(()));
+    assert!(pool.release(co2).is_ok());
 }
 
 // --- FPU state across yields ---
@@ -598,9 +621,9 @@ fn stress_pool_reuse() {
     });
 
     for _ in 0..N {
-        let mut co = pool.acquire(|_ctx: Context| {}).unwrap();
+        let co = pool.acquire(|_ctx: Context| {}).unwrap();
         assert_eq!(co.resume(), Ok(State::Dead));
-        assert_eq!(pool.release(&mut co), Ok(()));
+        assert!(pool.release(co).is_ok());
     }
 
     assert_eq!(pool.active_count(), 0);

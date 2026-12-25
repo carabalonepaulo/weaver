@@ -27,6 +27,10 @@ type Callback = Box<dyn FnOnce() + Send + 'static>;
 struct Descendants {
     children: Vec<Weak<TokenInner>>,
     callbacks: Vec<Callback>,
+    /// Next child count at which dead weak references are pruned. Doubling
+    /// this after each prune keeps the amortized cost O(1) per spawned child
+    /// while bounding the memory held by long-lived parents.
+    prune_at: usize,
 }
 
 struct TokenInner {
@@ -42,6 +46,7 @@ fn new_inner() -> Arc<TokenInner> {
         descendants: Mutex::new(Descendants {
             children: Vec::new(),
             callbacks: Vec::new(),
+            prune_at: 64,
         }),
     })
 }
@@ -86,6 +91,7 @@ impl CancelToken {
                 let mut descendants = lock(&current.descendants);
                 let callbacks = std::mem::take(&mut descendants.callbacks);
                 let children = std::mem::take(&mut descendants.children);
+                descendants.prune_at = 64;
                 let mut upgraded = Vec::with_capacity(children.len());
                 for weak in children {
                     if let Some(child) = weak.upgrade() {
@@ -121,6 +127,10 @@ impl CancelToken {
             if self.inner.cancelled.load(Ordering::Acquire) {
                 true
             } else {
+                if descendants.children.len() >= descendants.prune_at {
+                    descendants.children.retain(|weak| weak.strong_count() > 0);
+                    descendants.prune_at = (descendants.children.len().saturating_mul(2)).max(64);
+                }
                 descendants.children.push(Arc::downgrade(&child));
                 false
             }
@@ -236,5 +246,44 @@ impl Operation for Cancelled<'_> {
 impl Drop for Cancelled<'_> {
     fn drop(&mut self) {
         self.unregister();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_child_tokens_are_pruned() {
+        let parent = CancelToken::new();
+        for _ in 0..5000 {
+            let child = parent.child_token();
+            drop(child);
+        }
+        let len = lock(&parent.inner.descendants).children.len();
+        assert!(len <= 64, "dead children retained: {len}");
+    }
+
+    #[test]
+    fn live_children_survive_pruning_and_are_cancelled() {
+        let parent = CancelToken::new();
+        let live: Vec<CancelToken> = (0..10).map(|_| parent.child_token()).collect();
+        for _ in 0..5000 {
+            let dead = parent.child_token();
+            drop(dead);
+        }
+        {
+            let d = lock(&parent.inner.descendants);
+            assert!(
+                d.children.len() <= 64,
+                "children list not pruned: {}",
+                d.children.len()
+            );
+        }
+        parent.cancel();
+        for child in &live {
+            assert!(child.is_cancelled());
+        }
+        assert!(lock(&parent.inner.descendants).children.is_empty());
     }
 }

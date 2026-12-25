@@ -180,19 +180,6 @@ impl<T> SendPtr<T> {
     }
 }
 
-/// Marks a value as `Send` for storage in a pinned task's join hook. The value
-/// (`Arc<JoinCell<R>>` with non-`Send` `R`) is only accessed on the home
-/// worker; the matching `JoinHandle<R>` is automatically `!Send` when `R` is.
-struct SendErased<T>(T);
-
-unsafe impl<T> Send for SendErased<T> {}
-
-impl<T> SendErased<T> {
-    fn get(&self) -> &T {
-        &self.0
-    }
-}
-
 /// Heap payload of a pinned task: everything that may be non-`Send`.
 struct LocalPayload<F, R> {
     f: F,
@@ -200,6 +187,84 @@ struct LocalPayload<F, R> {
     entry_join: Arc<JoinCell<R>>,
     token: CancelToken,
     on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+/// Inline completion hook of a task: an erased `Arc<JoinCell<R>>` plus
+/// monomorphized `complete`/`drop` functions. Stored in the `Task` so a spawn
+/// does not allocate a boxed closure just to report the join result.
+struct FinishHook {
+    data: *const (),
+    complete: unsafe fn(*const (), Outcome),
+    drop_data: unsafe fn(*const ()),
+}
+
+// SAFETY: for a normal task the erased payload is `Arc<JoinCell<R>>` with
+// `R: Send`. For a pinned task (`join_local`) `R` may be `!Send`; the hook is
+// created on the task's home worker and only ever dereferenced on that worker
+// (the pointer is merely moved inside `Task`, never accessed from another
+// thread), matching the existing `SendErased` contract for local payloads.
+unsafe impl Send for FinishHook {}
+
+unsafe fn finish_join_complete<R>(data: *const (), outcome: Outcome) {
+    // SAFETY: `data` came from `Arc::into_raw` of an `Arc<JoinCell<R>>` and is
+    // kept alive by the hook until after `complete` returns.
+    let join = unsafe { &*(data as *const JoinCell<R>) };
+    match outcome {
+        Outcome::Completed => join.complete_stored(),
+        Outcome::Cancelled => join.finish(Err(JoinError::Cancelled)),
+        Outcome::Panicked(payload) => join.finish(Err(JoinError::Panicked(payload))),
+    }
+}
+
+unsafe fn finish_join_drop<R>(data: *const ()) {
+    // SAFETY: reconstructs the `Arc` whose strong reference was stored by
+    // `FinishHook::join`.
+    drop(unsafe { Arc::from_raw(data as *const JoinCell<R>) });
+}
+
+/// Drops the erased `JoinCell` reference even if the hook body panics.
+struct FinishHookGuard {
+    data: *const (),
+    drop_data: unsafe fn(*const ()),
+}
+
+impl Drop for FinishHookGuard {
+    fn drop(&mut self) {
+        // SAFETY: `data` is the pointer stored in the hook, dropped once.
+        unsafe { (self.drop_data)(self.data) }
+    }
+}
+
+impl FinishHook {
+    fn join<R: Send>(join: Arc<JoinCell<R>>) -> FinishHook {
+        FinishHook {
+            data: Arc::into_raw(join) as *const (),
+            complete: finish_join_complete::<R>,
+            drop_data: finish_join_drop::<R>,
+        }
+    }
+
+    /// Pinned tasks may have `!Send` results; the hook only runs on the home
+    /// worker (see the safety note on `impl Send for FinishHook`).
+    fn join_local<R>(join: Arc<JoinCell<R>>) -> FinishHook {
+        FinishHook {
+            data: Arc::into_raw(join) as *const (),
+            complete: finish_join_complete::<R>,
+            drop_data: finish_join_drop::<R>,
+        }
+    }
+
+    fn finish(self, outcome: Outcome) {
+        let guard = FinishHookGuard {
+            data: self.data,
+            drop_data: self.drop_data,
+        };
+        // SAFETY: `complete` is monomorphized for the same `R` as `data`.
+        unsafe {
+            (self.complete)(self.data, outcome);
+        }
+        drop(guard);
+    }
 }
 
 struct Task {
@@ -218,7 +283,7 @@ struct Task {
     /// access is guaranteed by the state machine: a task in a run queue or
     /// running is owned by exactly one worker; while parked nobody touches it.
     coro: UnsafeCell<Option<Box<Coro>>>,
-    on_finish: Mutex<Option<Box<dyn FnOnce(Outcome) + Send>>>,
+    on_finish: Mutex<Option<FinishHook>>,
     /// Scopes currently open on this task's stack. Cancellation is deferred
     /// until every active scope has zero live children (so borrowed data
     /// cannot be dropped while scoped children still use it).
@@ -320,18 +385,19 @@ impl InjectQueue {
     fn steal(&self, local: Option<&DequeWorker<Arc<Task>>>) -> Option<Arc<Task>> {
         const BATCH: usize = 32;
         let mut queue = lock(&self.queue);
-        if queue.is_empty() {
-            return None;
-        }
+        // Return the oldest queued task (FIFO order is observable, e.g. spawn
+        // order); move the following ones into the worker's local deque so a
+        // burst crosses the lock once.
+        let first = queue.pop_front()?;
         if let Some(local) = local {
-            let extra = (queue.len() - 1).min(BATCH - 1);
+            let extra = queue.len().min(BATCH - 1);
             for _ in 0..extra {
                 if let Some(task) = queue.pop_front() {
                     local.push(task);
                 }
             }
         }
-        queue.pop_front()
+        Some(first)
     }
 }
 
@@ -543,19 +609,16 @@ impl RuntimeInner {
         }
     }
 
-    fn acquire_coro<F>(&self, entry: F) -> Box<Coro>
-    where
-        F: FnOnce(coro::Context) + Send + 'static,
-    {
+    fn acquire_coro(&self, entry: coro::Entry) -> Box<Coro> {
         if let Some(worker) = current_worker() {
             worker
                 .pool
                 .borrow_mut()
-                .acquire(entry)
+                .acquire_entry(entry)
                 .expect("weaver: failed to allocate coroutine stack")
         } else {
             lock(&self.fallback_pool)
-                .acquire(entry)
+                .acquire_entry(entry)
                 .expect("weaver: failed to allocate coroutine stack")
         }
     }
@@ -814,56 +877,37 @@ impl RuntimeInner {
             state: AtomicU64::new(pack_state(Phase::Queued, EV_NONE, 0)),
             cancel_requested: AtomicBool::new(false),
             coro: UnsafeCell::new(None),
-            on_finish: Mutex::new(None),
+            // Completion hook stored inline (no boxed closure per spawn).
+            on_finish: Mutex::new(Some(FinishHook::join::<R>(join.clone()))),
             scopes: Mutex::new(Vec::new()),
         });
-
-        {
-            let join = join.clone();
-            // Runs after the coroutine is dead (its entry closure and captured
-            // values already dropped). Only here does the join complete, so a
-            // joiner never observes resources of a task that has not finished.
-            let hook: Box<dyn FnOnce(Outcome) + Send + 'a> =
-                Box::new(move |outcome: Outcome| match outcome {
-                    Outcome::Completed => join.complete_stored(),
-                    Outcome::Cancelled => join.finish(Err(JoinError::Cancelled)),
-                    Outcome::Panicked(payload) => join.finish(Err(JoinError::Panicked(payload))),
-                });
-            // SAFETY: the hook is dropped when the task finishes, before 'a
-            // ends (see function contract).
-            *lock(&task.on_finish) = Some(unsafe {
-                std::mem::transmute::<
-                    Box<dyn FnOnce(Outcome) + Send + 'a>,
-                    Box<dyn FnOnce(Outcome) + Send + 'static>,
-                >(hook)
-            });
-        }
 
         let entry_task = task.clone();
         let entry_join = join.clone();
         let done_guard = DoneGuard(on_done);
-        let entry = move |coro_ctx: coro::Context| {
-            // Runs on drop at the end of this body or during unwind; if the
-            // coroutine is cancelled before starting, the closure itself is
-            // dropped and the guard still runs.
-            let _on_done = done_guard;
-            let mut ctx = Context::new(entry_task.clone(), coro_ctx, token);
-            let value = f(&mut ctx);
-            drop(ctx);
-            // Publish the value; completion (done + wake) happens in
-            // finish_task once the coroutine is dead.
-            entry_join.store(Ok(value));
-        };
+        let entry: Box<dyn FnOnce(coro::Context) + Send + 'a> =
+            Box::new(move |coro_ctx: coro::Context| {
+                // Runs on drop at the end of this body or during unwind; if the
+                // coroutine is cancelled before starting, the closure itself is
+                // dropped and the guard still runs.
+                let _on_done = done_guard;
+                let mut ctx = Context::new(entry_task.clone(), coro_ctx, token);
+                let value = f(&mut ctx);
+                drop(ctx);
+                // Publish the value; completion (done + wake) happens in
+                // finish_task once the coroutine is dead.
+                entry_join.store(Ok(value));
+            });
 
         on_created(&task);
 
         let coro = {
-            let entry: Box<dyn FnOnce(coro::Context) + Send + 'a> = Box::new(entry);
+            // Entry is boxed exactly once and handed to the pool as-is; the
+            // pool reuses the `Box<Coro>` shell across spawns.
             // SAFETY: the coroutine dies (dropping the enclosed closure) before
             // 'a ends (see function contract).
-            let entry_static: Box<dyn FnOnce(coro::Context) + Send + 'static> =
-                unsafe { std::mem::transmute(entry) };
-            self.acquire_coro(move |coro_ctx| entry_static(coro_ctx))
+            let entry_static: coro::Entry = unsafe { std::mem::transmute(entry) };
+            self.acquire_coro(entry_static)
         };
         task.store_coro(coro);
 
@@ -902,23 +946,11 @@ impl RuntimeInner {
             state: AtomicU64::new(pack_state(Phase::Queued, EV_NONE, 0)),
             cancel_requested: AtomicBool::new(false),
             coro: UnsafeCell::new(None),
-            on_finish: Mutex::new(None),
+            // Pinned tasks may have !Send results; this hook is only ever run
+            // on the home worker.
+            on_finish: Mutex::new(Some(FinishHook::join_local::<R>(join.clone()))),
             scopes: Mutex::new(Vec::new()),
         });
-
-        {
-            // SAFETY: the hook (and the `Arc<JoinCell<R>>` it touches) only
-            // runs on the home worker; `JoinHandle<R>` is !Send for !Send R.
-            let join_hook = SendErased(join.clone());
-            *lock(&task.on_finish) = Some(Box::new(move |outcome: Outcome| {
-                let join = join_hook.get();
-                match outcome {
-                    Outcome::Completed => join.complete_stored(),
-                    Outcome::Cancelled => join.finish(Err(JoinError::Cancelled)),
-                    Outcome::Panicked(payload) => join.finish(Err(JoinError::Panicked(payload))),
-                }
-            }));
-        }
 
         let payload = Box::new(LocalPayload {
             f,
@@ -928,7 +960,7 @@ impl RuntimeInner {
             on_done,
         });
         let raw = SendPtr(Box::into_raw(payload));
-        let entry = move |coro_ctx: coro::Context| {
+        let entry: coro::Entry = Box::new(move |coro_ctx: coro::Context| {
             // SAFETY: pinned task: the scheduler only resumes it on its home
             // worker and the payload is consumed exactly once here.
             let payload = unsafe { Box::from_raw(raw.take()) };
@@ -944,7 +976,7 @@ impl RuntimeInner {
             let value = f(&mut ctx);
             drop(ctx);
             entry_join.store(Ok(value));
-        };
+        });
 
         let coro = self.acquire_coro(entry);
         task.store_coro(coro);
@@ -1087,7 +1119,7 @@ fn run_task(rt: &Arc<RuntimeInner>, task: &Arc<Task>) {
     }
 }
 
-fn finish_task(rt: &Arc<RuntimeInner>, task: &Arc<Task>, mut coro: Box<Coro>) {
+fn finish_task(rt: &Arc<RuntimeInner>, task: &Arc<Task>, coro: Box<Coro>) {
     let outcome = coro.take_outcome().unwrap_or(Outcome::Completed);
 
     // Mark finished and invalidate any stale waker epoch.
@@ -1105,17 +1137,16 @@ fn finish_task(rt: &Arc<RuntimeInner>, task: &Arc<Task>, mut coro: Box<Coro>) {
     }
 
     if let Some(hook) = lock(&task.on_finish).take() {
-        hook(outcome);
+        hook.finish(outcome);
     }
 
     if let Some(worker) = current_worker() {
         let mut pool = worker.pool.borrow_mut();
-        let _ = pool.release(&mut coro);
+        let _ = pool.release(coro);
     } else {
         let mut pool = lock(&rt.fallback_pool);
-        let _ = pool.release(&mut coro);
+        let _ = pool.release(coro);
     }
-    drop(coro);
 
     lock(&rt.tasks).remove(&task.id);
 
