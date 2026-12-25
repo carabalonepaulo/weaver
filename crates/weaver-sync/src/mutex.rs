@@ -6,8 +6,8 @@
 //! longest-waiting task; a task cancelled between grant and resume passes the
 //! ownership on (drop guard), so no wakeup is lost.
 //!
-//! Locking is an [`Operation`]: `m.lock().wait(ctx)` to block, or
-//! `select!(ctx, g = m.lock() => ...)` to combine with other waits.
+//! Locking is an [`Operation`]: `m.lock().wait()` to block, or
+//! `select! { g = m.lock() => ... }` to combine with other waits.
 
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};

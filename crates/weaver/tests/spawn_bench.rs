@@ -51,40 +51,40 @@ fn median(mut values: Vec<f64>) -> f64 {
 fn spawn_bench() {
     let rt = Runtime::builder().worker_threads(4).build();
 
-    // ---- Allocations per ctx.spawn ----------------------------------------
+    // ---- Allocations per spawn ----------------------------------------
     // Measured around the spawn call only: reset counters, spawn one task,
     // read the counters, then join outside the measured window. One task at a
     // time keeps scheduler queue capacities warm and avoids measuring queue
     // growth.
-    let per_spawn = rt.block_on(|ctx: &mut Context| {
+    let per_spawn = rt.block_on(|| {
         for _ in 0..64 {
-            ctx.spawn(|_ctx: &mut Context| {}).join().wait(ctx).unwrap();
+            spawn(|| {}).join().wait().unwrap();
         }
         const N: usize = 1000;
         let mut total = 0usize;
         for _ in 0..N {
             let before = allocs();
-            let handle = ctx.spawn(|_ctx: &mut Context| {});
+            let handle = spawn(|| {});
             total += allocs() - before;
-            handle.join().wait(ctx).unwrap();
+            handle.join().wait().unwrap();
         }
         total as f64 / N as f64
     });
-    eprintln!("alloc/ctx.spawn: {per_spawn:.2}");
+    eprintln!("alloc/spawn: {per_spawn:.2}");
     assert!(
         per_spawn <= 3.01,
-        "ctx.spawn allocation regression: {per_spawn:.2} per spawn"
+        "spawn allocation regression: {per_spawn:.2} per spawn"
     );
 
     // ---- Allocations per runtime.spawn (from outside a task) --------------
     let mut total = 0usize;
     const N: usize = 1000;
     for _ in 0..64 {
-        rt.spawn(|_ctx: &mut Context| {}).wait().unwrap();
+        rt.spawn(|| {}).wait().unwrap();
     }
     for _ in 0..N {
         let before = allocs();
-        let handle = rt.spawn(|_ctx: &mut Context| {});
+        let handle = rt.spawn(|| {});
         total += allocs() - before;
         handle.wait().unwrap();
     }
@@ -98,24 +98,24 @@ fn spawn_bench() {
         "runtime.spawn allocation regression: {per_root_spawn:.2} per spawn"
     );
 
-    // ---- Allocations per ctx.scope (empty scope) --------------------------
-    let per_scope = rt.block_on(|ctx: &mut Context| {
+    // ---- Allocations per scope (empty scope) --------------------------
+    let per_scope = rt.block_on(|| {
         for _ in 0..64 {
-            ctx.scope(|_s, _ctx| {});
+            scope(|_s| {});
         }
         const N: usize = 1000;
         let mut total = 0usize;
         for _ in 0..N {
             let before = allocs();
-            ctx.scope(|_s, _ctx| {});
+            scope(|_s| {});
             total += allocs() - before;
         }
         total as f64 / N as f64
     });
-    eprintln!("alloc/ctx.scope (empty): {per_scope:.2}");
+    eprintln!("alloc/scope (empty): {per_scope:.2}");
     assert!(
         per_scope <= 1.01,
-        "ctx.scope allocation regression: {per_scope:.2} per scope"
+        "scope allocation regression: {per_scope:.2} per scope"
     );
 
     // Timings below use a single-worker runtime for the sequential/batch
@@ -125,27 +125,27 @@ fn spawn_bench() {
     let rt1 = Runtime::builder().worker_threads(1).build();
 
     // ---- Timing: empty scope create/close (1 worker) ----------------------
-    let scope_ns = rt1.block_on(|ctx: &mut Context| {
+    let scope_ns = rt1.block_on(|| {
         for _ in 0..1_000 {
-            ctx.scope(|_s, _ctx| {});
+            scope(|_s| {});
         }
         let start = Instant::now();
         for _ in 0..100_000 {
-            ctx.scope(|_s, _ctx| {});
+            scope(|_s| {});
         }
         start.elapsed().as_nanos() as f64 / 100_000.0
     });
-    eprintln!("empty ctx.scope (1 worker): {scope_ns:.0} ns/scope");
+    eprintln!("empty scope (1 worker): {scope_ns:.0} ns/scope");
 
     // ---- Timing: sequential spawn + join (one task at a time) ------------
     const SEQ: usize = 20_000;
-    let seq_ns = rt1.block_on(|ctx: &mut Context| {
+    let seq_ns = rt1.block_on(|| {
         for _ in 0..2_000 {
-            let _ = ctx.spawn(|_ctx: &mut Context| 1u64).join().wait(ctx).unwrap();
+            let _ = spawn(|| 1u64).join().wait().unwrap();
         }
         let start = Instant::now();
         for _ in 0..SEQ {
-            let _ = ctx.spawn(|_ctx: &mut Context| 1u64).join().wait(ctx).unwrap();
+            let _ = spawn(|| 1u64).join().wait().unwrap();
         }
         start.elapsed().as_nanos() as f64 / SEQ as f64
     });
@@ -154,24 +154,24 @@ fn spawn_bench() {
     // ---- Timing: batch spawn + join, trivial task -------------------------
     const TASKS1: usize = 64;
     const ROUNDS: usize = 200;
-    let times = rt1.block_on(|ctx: &mut Context| {
+    let times = rt1.block_on(|| {
         let mut times = Vec::new();
         let mut handles = Vec::with_capacity(TASKS1);
         for _ in 0..8 {
             for _ in 0..TASKS1 {
-                handles.push(ctx.spawn(|_ctx: &mut Context| 1u64));
+                handles.push(spawn(|| 1u64));
             }
             for h in handles.drain(..) {
-                let _ = h.join().wait(ctx).unwrap();
+                let _ = h.join().wait().unwrap();
             }
         }
         for _ in 0..ROUNDS {
             let start = Instant::now();
             for _ in 0..TASKS1 {
-                handles.push(ctx.spawn(|_ctx: &mut Context| 1u64));
+                handles.push(spawn(|| 1u64));
             }
             for h in handles.drain(..) {
-                let _ = h.join().wait(ctx).unwrap();
+                let _ = h.join().wait().unwrap();
             }
             times.push(start.elapsed().as_nanos() as f64 / TASKS1 as f64);
         }
@@ -184,30 +184,30 @@ fn spawn_bench() {
     );
 
     // ---- Timing: batch spawn + join, task yields once ---------------------
-    let times = rt1.block_on(|ctx: &mut Context| {
+    let times = rt1.block_on(|| {
         let mut times = Vec::new();
         let mut handles = Vec::with_capacity(TASKS1);
         for _ in 0..8 {
             for _ in 0..TASKS1 {
-                handles.push(ctx.spawn(|ctx: &mut Context| {
-                    ctx.yield_now();
+                handles.push(spawn(|| {
+                    yield_now();
                     1u64
                 }));
             }
             for h in handles.drain(..) {
-                let _ = h.join().wait(ctx).unwrap();
+                let _ = h.join().wait().unwrap();
             }
         }
         for _ in 0..ROUNDS {
             let start = Instant::now();
             for _ in 0..TASKS1 {
-                handles.push(ctx.spawn(|ctx: &mut Context| {
-                    ctx.yield_now();
+                handles.push(spawn(|| {
+                    yield_now();
                     1u64
                 }));
             }
             for h in handles.drain(..) {
-                let _ = h.join().wait(ctx).unwrap();
+                let _ = h.join().wait().unwrap();
             }
             times.push(start.elapsed().as_nanos() as f64 / TASKS1 as f64);
         }
@@ -222,24 +222,24 @@ fn spawn_bench() {
     // ---- Timing: 4-worker throughput (includes OS stack churn) ------------
     const TASKS4: usize = 512;
     const ROUNDS4: usize = 100;
-    let times = rt.block_on(|ctx: &mut Context| {
+    let times = rt.block_on(|| {
         let mut times = Vec::new();
         let mut handles = Vec::with_capacity(TASKS4);
         for _ in 0..8 {
             for _ in 0..TASKS4 {
-                handles.push(ctx.spawn(|_ctx: &mut Context| 1u64));
+                handles.push(spawn(|| 1u64));
             }
             for h in handles.drain(..) {
-                let _ = h.join().wait(ctx).unwrap();
+                let _ = h.join().wait().unwrap();
             }
         }
         for _ in 0..ROUNDS4 {
             let start = Instant::now();
             for _ in 0..TASKS4 {
-                handles.push(ctx.spawn(|_ctx: &mut Context| 1u64));
+                handles.push(spawn(|| 1u64));
             }
             for h in handles.drain(..) {
-                let _ = h.join().wait(ctx).unwrap();
+                let _ = h.join().wait().unwrap();
             }
             times.push(start.elapsed().as_nanos() as f64 / TASKS4 as f64);
         }

@@ -135,6 +135,38 @@ pub fn in_coroutine() -> bool {
     !current().is_null()
 }
 
+/// Returns the opaque runtime data slot of the currently running coroutine.
+///
+/// Returns null when called outside a coroutine or when the coroutine has no
+/// user data set. Runtimes use this to attach their per-task state to the
+/// coroutine, so it follows the coroutine across thread migrations.
+pub fn current_user_data() -> *mut () {
+    let co = current();
+    if co.is_null() {
+        ptr::null_mut()
+    } else {
+        // SAFETY: `co` is the coroutine currently running on this thread; only
+        // the running coroutine (or its owner while it is suspended) touches
+        // the slot, and the TLS lookup above is refreshed across switches.
+        unsafe { *(*co).user_data.get() }
+    }
+}
+
+/// Sets the current coroutine's opaque runtime data slot.
+///
+/// Panics when called outside a coroutine. Intended for the runtime driving
+/// the coroutine; the slot is cleared when the shell is reused from a pool.
+pub fn set_current_user_data(data: *mut ()) {
+    let co = current();
+    if co.is_null() {
+        panic!("weaver-coro: set_current_user_data called outside a coroutine");
+    }
+    // SAFETY: see `current_user_data`.
+    unsafe {
+        *(*co).user_data.get() = data;
+    }
+}
+
 /// True when a panic payload is weaver's private forced-cancellation payload.
 /// Runtimes that need to run cleanup code with `catch_unwind` around a
 /// suspension point use this to re-throw cancellation instead of swallowing
@@ -192,6 +224,9 @@ pub struct Coro {
     state: UnsafeCell<State>,
     cancel_pending: UnsafeCell<bool>,
     outcome: UnsafeCell<Option<Outcome>>,
+    /// Opaque slot for the runtime driving this coroutine (e.g. its task
+    /// context pointer). Untouched by coro itself and cleared on reset.
+    user_data: UnsafeCell<*mut ()>,
 }
 
 // The coroutine owns its stack exclusively while suspended; the entry is Send.
@@ -230,6 +265,7 @@ impl Coro {
             state: UnsafeCell::new(State::Dead),
             cancel_pending: UnsafeCell::new(false),
             outcome: UnsafeCell::new(None),
+            user_data: UnsafeCell::new(ptr::null_mut()),
         }
     }
 
@@ -243,6 +279,7 @@ impl Coro {
         *self.state.get_mut() = State::Suspended;
         *self.cancel_pending.get_mut() = false;
         *self.outcome.get_mut() = None;
+        *self.user_data.get_mut() = ptr::null_mut();
 
         let co_ptr: *mut Coro = self as *mut Coro;
         let stack_copy = stack;
@@ -262,6 +299,7 @@ impl Coro {
         *self.entry.get_mut() = None;
         *self.outcome.get_mut() = None;
         *self.cancel_pending.get_mut() = false;
+        *self.user_data.get_mut() = ptr::null_mut();
     }
 
     pub(crate) fn put_stack(&mut self, stack: sys::Stack) {
@@ -373,6 +411,14 @@ unsafe fn suspend_raw() {
     let co = current();
     if co.is_null() {
         panic!("Context::suspend called outside of a coroutine");
+    }
+    // Suspending while an unwind is in progress would pause an active panic
+    // mid-stack and switch to the resuming context/thread, which is not
+    // supported (and under forced cancellation would unwind again on top of
+    // the first panic). Fail fast instead; blocking operations are not allowed
+    // in `Drop` during unwinding.
+    if std::thread::panicking() {
+        panic!("weaver: cannot suspend a coroutine while unwinding (blocking operation in Drop?)");
     }
     unsafe {
         if *(*co).cancel_pending.get() {

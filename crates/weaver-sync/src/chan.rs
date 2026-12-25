@@ -8,8 +8,8 @@
 //! guaranteed its value.
 //!
 //! Both directions are [`Operation`]s:
-//! `rx.recv().wait(ctx)` / `tx.send(v).wait(ctx)` to block,
-//! `select!(ctx, v = rx.recv() => ..., _ = tx.send(v) => ...)` to select.
+//! `rx.recv().wait()` / `tx.send(v).wait()` to block,
+//! `select! { v = rx.recv() => ..., _ = tx.send(v) => ... }` to select.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -176,7 +176,7 @@ impl<T> Sender<T> {
     /// longest-parked receiver, else buffered (unbounded, or bounded with
     /// room), else parks until a receiver makes room (or the channel closes).
     ///
-    /// `tx.send(v).wait(ctx)` blocks; `select!` can wait on it too. If another
+    /// `tx.send(v).wait()` blocks; `select!` can wait on it too. If another
     /// arm wins the select, the operation is dropped and the value with it.
     pub fn send(&self, value: T) -> Send<'_, T> {
         Send {
@@ -356,7 +356,7 @@ impl<T> Receiver<T> {
     /// Returns the operation that receives a value, parking while the channel
     /// is empty. Output `None` means the channel is closed (and drained).
     ///
-    /// `rx.recv().wait(ctx)` blocks; `select!` can wait on it too.
+    /// `rx.recv().wait()` blocks; `select!` can wait on it too.
     pub fn recv(&self) -> Recv<'_, T> {
         Recv {
             inner: &self.inner,

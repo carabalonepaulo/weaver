@@ -78,15 +78,15 @@ fn bench_coro_switches(n: usize) {
 
 fn bench_spawn_empty(workers: usize, n: usize) {
     let rt = rt(workers);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         let start = Instant::now();
         let mut done = 0;
         while done < n {
             let k = 256.min(n - done);
             let handles: Vec<_> = (0..k)
-                .map(|_| ctx.spawn(|_ctx: &mut Context| {}))
+                .map(|_| spawn(|| {}))
                 .collect();
-            let results = join_many(ctx, handles);
+            let results = join_many(handles);
             assert!(results.iter().all(|r| r.is_ok()));
             done += k;
         }
@@ -102,19 +102,19 @@ fn bench_spawn_empty(workers: usize, n: usize) {
 
 fn bench_spawn_arg(workers: usize, n: usize) {
     let rt = rt(workers);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         let start = Instant::now();
         let mut done = 0;
         while done < n {
             let k = 256.min(n - done);
             let handles: Vec<_> = (0..k)
                 .map(|i| {
-                    ctx.spawn(move |_ctx: &mut Context| {
+                    spawn(move || {
                         std::hint::black_box(i);
                     })
                 })
                 .collect();
-            let results = join_many(ctx, handles);
+            let results = join_many(handles);
             assert!(results.iter().all(|r| r.is_ok()));
             done += k;
         }
@@ -130,7 +130,7 @@ fn bench_spawn_arg(workers: usize, n: usize) {
 
 fn bench_chan_pingpong(workers: usize, rounds: usize, cap: Option<usize>) {
     let rt = rt(workers);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         // Two one-way channels: ping -> pong and pong -> ping.
         let (tx_ping, rx_ping) = match cap {
             Some(c) => bounded::<usize>(c),
@@ -141,20 +141,20 @@ fn bench_chan_pingpong(workers: usize, rounds: usize, cap: Option<usize>) {
             None => unbounded::<usize>(),
         };
         let start = Instant::now();
-        let ping = ctx.spawn(move |ctx: &mut Context| {
+        let ping = spawn(move || {
             for i in 0..rounds {
-                tx_ping.send(i).wait(ctx).unwrap();
-                let _ = rx_pong.recv().wait(ctx);
+                tx_ping.send(i).wait().unwrap();
+                let _ = rx_pong.recv().wait();
             }
         });
-        let pong = ctx.spawn(move |ctx: &mut Context| {
+        let pong = spawn(move || {
             for _ in 0..rounds {
-                let _ = rx_ping.recv().wait(ctx);
-                tx_pong.send(0).wait(ctx).unwrap();
+                let _ = rx_ping.recv().wait();
+                tx_pong.send(0).wait().unwrap();
             }
         });
-        ping.join().wait(ctx).unwrap();
-        pong.join().wait(ctx).unwrap();
+        ping.join().wait().unwrap();
+        pong.join().wait().unwrap();
         start.elapsed()
     });
     let label = match cap {
@@ -169,21 +169,21 @@ fn bench_chan_pingpong(workers: usize, rounds: usize, cap: Option<usize>) {
 /// this isolates buffer probe/push/pop + send/recv bookkeeping.
 fn bench_chan_burst(workers: usize, n: usize) {
     let rt = rt(workers);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         let (tx, rx) = unbounded::<usize>();
         let start = Instant::now();
-        let producer = ctx.spawn(move |ctx: &mut Context| {
+        let producer = spawn(move || {
             for i in 0..n {
-                tx.send(i).wait(ctx).unwrap();
+                tx.send(i).wait().unwrap();
             }
         });
-        let consumer = ctx.spawn(move |ctx: &mut Context| {
+        let consumer = spawn(move || {
             for _ in 0..n {
-                rx.recv().wait(ctx).unwrap();
+                rx.recv().wait().unwrap();
             }
         });
-        producer.join().wait(ctx).unwrap();
-        consumer.join().wait(ctx).unwrap();
+        producer.join().wait().unwrap();
+        consumer.join().wait().unwrap();
         start.elapsed()
     });
     report(&format!("chan unbounded burst (w={workers})"), n, elapsed, "msgs");
@@ -192,21 +192,21 @@ fn bench_chan_burst(workers: usize, n: usize) {
 fn bench_lockfree_burst(workers: usize, n: usize) {
     use weaver::sync::lockfree;
     let rt = rt(workers);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         let (tx, rx) = lockfree::unbounded::<usize>();
         let start = Instant::now();
-        let producer = ctx.spawn(move |ctx: &mut Context| {
+        let producer = spawn(move || {
             for i in 0..n {
-                tx.send(i).wait(ctx).unwrap();
+                tx.send(i).wait().unwrap();
             }
         });
-        let consumer = ctx.spawn(move |ctx: &mut Context| {
+        let consumer = spawn(move || {
             for _ in 0..n {
-                rx.recv().wait(ctx).unwrap();
+                rx.recv().wait().unwrap();
             }
         });
-        producer.join().wait(ctx).unwrap();
-        consumer.join().wait(ctx).unwrap();
+        producer.join().wait().unwrap();
+        consumer.join().wait().unwrap();
         start.elapsed()
     });
     report(
@@ -220,24 +220,24 @@ fn bench_lockfree_burst(workers: usize, n: usize) {
 fn bench_lockfree_pingpong(workers: usize, rounds: usize) {
     use weaver::sync::lockfree;
     let rt = rt(workers);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         let (tx_ping, rx_ping) = lockfree::unbounded::<usize>();
         let (tx_pong, rx_pong) = lockfree::unbounded::<usize>();
         let start = Instant::now();
-        let ping = ctx.spawn(move |ctx: &mut Context| {
+        let ping = spawn(move || {
             for i in 0..rounds {
-                tx_ping.send(i).wait(ctx).unwrap();
-                let _ = rx_pong.recv().wait(ctx);
+                tx_ping.send(i).wait().unwrap();
+                let _ = rx_pong.recv().wait();
             }
         });
-        let pong = ctx.spawn(move |ctx: &mut Context| {
+        let pong = spawn(move || {
             for _ in 0..rounds {
-                let _ = rx_ping.recv().wait(ctx);
-                tx_pong.send(0).wait(ctx).unwrap();
+                let _ = rx_ping.recv().wait();
+                tx_pong.send(0).wait().unwrap();
             }
         });
-        ping.join().wait(ctx).unwrap();
-        pong.join().wait(ctx).unwrap();
+        ping.join().wait().unwrap();
+        pong.join().wait().unwrap();
         start.elapsed()
     });
     report(
@@ -250,22 +250,22 @@ fn bench_lockfree_pingpong(workers: usize, rounds: usize) {
 
 fn bench_mutex_contention(workers: usize, tasks: usize, iters: usize) {
     let rt = rt(workers);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         let m = Arc::new(Mutex::new(0usize));
         let start = Instant::now();
         let handles: Vec<_> = (0..tasks)
             .map(|_| {
                 let m = m.clone();
-                ctx.spawn(move |ctx: &mut Context| {
+                spawn(move || {
                     for _ in 0..iters {
-                        let mut g = m.lock().wait(ctx);
+                        let mut g = m.lock().wait();
                         *g += 1;
                     }
                 })
             })
             .collect();
         for h in handles {
-            h.join().wait(ctx).unwrap();
+            h.join().wait().unwrap();
         }
         start.elapsed()
     });
@@ -279,22 +279,22 @@ fn bench_mutex_contention(workers: usize, tasks: usize, iters: usize) {
 
 fn bench_semaphore_contention(workers: usize, tasks: usize, iters: usize) {
     let rt = rt(workers);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         let sem = Semaphore::new(1);
         let start = Instant::now();
         let handles: Vec<_> = (0..tasks)
             .map(|_| {
                 let sem = sem.clone();
-                ctx.spawn(move |ctx: &mut Context| {
+                spawn(move || {
                     for _ in 0..iters {
-                        let permit = sem.acquire().wait(ctx);
+                        let permit = sem.acquire().wait();
                         drop(permit);
                     }
                 })
             })
             .collect();
         for h in handles {
-            h.join().wait(ctx).unwrap();
+            h.join().wait().unwrap();
         }
         start.elapsed()
     });
@@ -311,17 +311,17 @@ fn bench_semaphore_contention(workers: usize, tasks: usize, iters: usize) {
 /// ordering: a waiter sends `ready` then parks before the coordinator runs).
 fn bench_signal_broadcast(waiters: usize, rounds: usize) {
     let rt = rt(1);
-    let elapsed = rt.block_on(move |ctx: &mut Context| {
+    let elapsed = rt.block_on(move || {
         let sig = Signal::new();
         let (tx_ready, rx_ready) = unbounded::<()>();
         let handles: Vec<_> = (0..waiters)
             .map(|_| {
                 let sig = sig.clone();
                 let tx = tx_ready.clone();
-                ctx.spawn(move |ctx: &mut Context| {
+                spawn(move || {
                     for _ in 0..rounds {
-                        tx.send(()).wait(ctx).unwrap();
-                        sig.wait().wait(ctx);
+                        tx.send(()).wait().unwrap();
+                        sig.wait().wait();
                     }
                 })
             })
@@ -330,12 +330,12 @@ fn bench_signal_broadcast(waiters: usize, rounds: usize) {
         let start = Instant::now();
         for _ in 0..rounds {
             for _ in 0..waiters {
-                rx_ready.recv().wait(ctx);
+                rx_ready.recv().wait();
             }
             sig.emit();
         }
         for h in handles {
-            h.join().wait(ctx).unwrap();
+            h.join().wait().unwrap();
         }
         start.elapsed()
     });

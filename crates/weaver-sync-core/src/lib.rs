@@ -104,7 +104,7 @@ impl fmt::Debug for Waker {
     }
 }
 
-/// Wakes a waiter registered for a select arm `case` (a blocking `.wait(ctx)`
+/// Wakes a waiter registered for a select arm `case` (a blocking `.wait_on(ctx)`
 /// uses case 0). Always delivered as a `Select` wake: the engine completes the
 /// winning operation and extracts its output.
 pub fn wake_waiter(waker: &Waker, case: u32, ok: bool) -> bool {
@@ -237,12 +237,12 @@ pub enum Complete {
 }
 
 /// A waitable operation: the thing a primitive returns from its verb methods
-/// (`rx.recv()`, `sem.acquire()`, `token.cancelled()`, `ctx.sleep(d)`, ...).
+/// (`rx.recv()`, `sem.acquire()`, `token.cancelled()`, `sleep(d)`, ...).
 ///
 /// An `Operation` is a small, single-owner value living on the waiting task's
 /// stack. It does **not** hold subscribers: [`Operation::register`] registers
 /// *this* operation's waiter (waker + output cell pointer) inside the
-/// primitive's own waiter queue. It is consumed by [`Operation::wait`] or
+/// primitive's own waiter queue. It is consumed by [`Operation::wait_on`] or
 /// dropped when another arm wins a `select!`.
 ///
 /// Every operation owns its output slot. Wake-side handlers either write the
@@ -253,10 +253,14 @@ pub enum Complete {
 pub trait Operation: Sized {
     type Output;
 
-    /// Blocks the current task until this operation completes and returns its
+    /// Blocks the current task on an explicit park capability and returns the
     /// output. Implemented as the select engine with a single arm: blocking
     /// and `select!` share exactly the same registration/handoff path.
-    fn wait(mut self, ctx: &mut dyn Park) -> Self::Output {
+    ///
+    /// This is the low-level, runtime-agnostic entry point (`weaver` exposes
+    /// the implicit `OperationExt::wait()` that fetches the current task's
+    /// park internally).
+    fn wait_on(mut self, ctx: &mut dyn Park) -> Self::Output {
         {
             let mut arm: &mut dyn OperationDyn = &mut self;
             select(ctx, std::slice::from_mut(&mut arm));

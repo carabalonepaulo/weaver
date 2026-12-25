@@ -54,14 +54,14 @@ fn measure(f: impl FnOnce()) -> usize {
 #[test]
 fn steady_state_operations_do_not_allocate() {
     let rt = Runtime::builder().worker_threads(1).build();
-    let report = rt.block_on(|ctx: &mut Context| {
+    let report = rt.block_on(|| {
         let mut report: Vec<(&'static str, usize)> = Vec::new();
 
         // ---- Ready (never park) operations --------------------------------
         let mutex = Mutex::new(0u32);
         let n = measure(|| {
             for _ in 0..1000 {
-                let guard = mutex.lock().wait(ctx);
+                let guard = mutex.lock().wait();
                 drop(guard);
             }
         });
@@ -70,7 +70,7 @@ fn steady_state_operations_do_not_allocate() {
         let sem = Semaphore::new(1000);
         let n = measure(|| {
             for _ in 0..1000 {
-                let permit = sem.acquire().wait(ctx);
+                let permit = sem.acquire().wait();
                 drop(permit);
             }
         });
@@ -80,25 +80,25 @@ fn steady_state_operations_do_not_allocate() {
         cancelled.cancel();
         let n = measure(|| {
             for _ in 0..1000 {
-                cancelled.cancelled().wait(ctx);
+                cancelled.cancelled().wait();
             }
         });
         report.push(("already-cancelled token wait x1000", n));
 
         let n = measure(|| {
             for _ in 0..200 {
-                ctx.sleep(Duration::ZERO).wait(ctx);
+                sleep(Duration::ZERO).wait();
             }
         });
         report.push(("ready sleep(Duration::ZERO) x200", n));
 
         let (tx, rx) = unbounded::<u32>();
         for i in 0..1000u32 {
-            tx.send(i).wait(ctx).unwrap();
+            tx.send(i).wait().unwrap();
         }
         let n = measure(|| {
             for i in 0..1000u32 {
-                assert_eq!(rx.recv().wait(ctx), Some(i));
+                assert_eq!(rx.recv().wait(), Some(i));
             }
         });
         report.push(("ready channel recv x1000", n));
@@ -106,28 +106,28 @@ fn steady_state_operations_do_not_allocate() {
         // ---- Parked + woken: channel ping-pong ----------------------------
         let (tx, rx) = unbounded::<u32>();
         let (ack_tx, ack_rx) = unbounded::<u32>();
-        let helper = ctx.spawn(move |ctx: &mut Context| {
-            while let Some(v) = rx.recv().wait(ctx) {
-                ack_tx.send(v).wait(ctx).unwrap();
+        let helper = spawn(move || {
+            while let Some(v) = rx.recv().wait() {
+                ack_tx.send(v).wait().unwrap();
                 if v == u32::MAX {
                     break;
                 }
             }
         });
         for i in 0..16u32 {
-            tx.send(i).wait(ctx).unwrap();
-            assert_eq!(ack_rx.recv().wait(ctx), Some(i));
+            tx.send(i).wait().unwrap();
+            assert_eq!(ack_rx.recv().wait(), Some(i));
         }
         let rounds = 1000u32;
         let n = measure(|| {
             for i in 0..rounds {
-                tx.send(i).wait(ctx).unwrap();
-                assert_eq!(ack_rx.recv().wait(ctx), Some(i));
+                tx.send(i).wait().unwrap();
+                assert_eq!(ack_rx.recv().wait(), Some(i));
             }
         });
         report.push(("channel ping-pong park/wake x1000", n));
-        tx.send(u32::MAX).wait(ctx).unwrap();
-        helper.join().wait(ctx).unwrap();
+        tx.send(u32::MAX).wait().unwrap();
+        helper.join().wait().unwrap();
 
         // ---- Parked + woken: wake-all signal ping-pong --------------------
         const WARMUP: u32 = 16;
@@ -139,33 +139,33 @@ fn steady_state_operations_do_not_allocate() {
             let go = go.clone();
             let done = done.clone();
             let ready = ready.clone();
-            ctx.spawn(move |ctx: &mut Context| {
+            spawn(move || {
                 ready.emit();
                 for _ in 0..(WARMUP + ROUNDS) {
-                    let _ = go.wait().wait(ctx);
+                    let _ = go.wait().wait();
                     done.emit();
                 }
             })
         };
-        let _ = ready.wait().wait(ctx);
+        let _ = ready.wait().wait();
         for _ in 0..WARMUP {
             go.emit();
-            let _ = done.wait().wait(ctx);
+            let _ = done.wait().wait();
         }
         let n = measure(|| {
             for _ in 0..ROUNDS {
                 go.emit();
-                let _ = done.wait().wait(ctx);
+                let _ = done.wait().wait();
             }
         });
         report.push(("signal ping-pong park/wake x500", n));
-        helper.join().wait(ctx).unwrap();
+        helper.join().wait().unwrap();
 
         // ---- Parked + woken: timer sleep ----------------------------------
-        ctx.sleep(Duration::from_micros(100)).wait(ctx); // warm timer slot/heap
+        sleep(Duration::from_micros(100)).wait(); // warm timer slot/heap
         let n = measure(|| {
             for _ in 0..60 {
-                ctx.sleep(Duration::from_micros(100)).wait(ctx);
+                sleep(Duration::from_micros(100)).wait();
             }
         });
         report.push(("sleep park/wake x60", n));
@@ -174,25 +174,24 @@ fn steady_state_operations_do_not_allocate() {
         let path = std::env::temp_dir().join(format!("weaver-alloc-{}.tmp", std::process::id()));
         let data = vec![7u8; 256];
         {
-            let file = fs::create(ctx, &path).wait(ctx).unwrap();
-            file.write_all(&data).wait(ctx).unwrap();
-            file.flush().wait(ctx).unwrap();
+            let file = fs::create(&path).wait().unwrap();
+            file.write_all(&data).wait().unwrap();
+            file.flush().wait().unwrap();
         }
         let mut opts = fs::OpenOptions::new();
         opts.read(true).write(true);
-        let file = opts.open(ctx, &path).wait(ctx).unwrap();
+        let file = opts.open(&path).wait().unwrap();
         let mut buf = [0u8; 256];
-        file.read(&mut buf).wait(ctx).unwrap(); // warm pool thread + job state
+        file.read(&mut buf).wait().unwrap(); // warm pool thread + job state
         assert_eq!(&buf[..], &data[..]);
 
         // Losing select arm: job is never built, write buffer never copied.
         let n = measure(|| {
             for _ in 0..100 {
-                let out = select!(ctx,
-                    r = file.read(&mut buf) => { let _ = r; 0u8 }
+                let out = select! {r = file.read(&mut buf) => { let _ = r; 0u8 }
                     _ = file.write(&data) => { 1u8 }
-                    _ = ctx.sleep(Duration::ZERO) => { 2u8 }
-                );
+                    _ = sleep(Duration::ZERO) => { 2u8 }
+};
                 assert_eq!(out, 2);
             }
         });
@@ -201,7 +200,7 @@ fn steady_state_operations_do_not_allocate() {
         // Submitted read: 1 job Arc + 1 payload staging buffer per op.
         let n = measure(|| {
             for _ in 0..200 {
-                let read = file.read(&mut buf).wait(ctx).unwrap();
+                let read = file.read(&mut buf).wait().unwrap();
                 assert!(read <= 256);
             }
         });
@@ -210,7 +209,7 @@ fn steady_state_operations_do_not_allocate() {
         // Submitted write: 1 job Arc + 1 copied payload buffer per op.
         let n = measure(|| {
             for _ in 0..200 {
-                file.write_all(&data).wait(ctx).unwrap();
+                file.write_all(&data).wait().unwrap();
             }
         });
         report.push(("fs file.write_all submitted x200", n));

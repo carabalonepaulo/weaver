@@ -12,14 +12,14 @@ use weaver::prelude::*;
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| ".".to_string());
     let rt = Runtime::builder().worker_threads(2).build();
-    rt.block_on(move |ctx: &mut Context| {
+    rt.block_on(move || {
         let running = Arc::new(AtomicBool::new(true));
 
         let lister = {
             let running = running.clone();
             let path = path.clone();
-            ctx.spawn(move |ctx: &mut Context| {
-                let entries = fs::read_dir(ctx, &path).wait(ctx).unwrap();
+            spawn(move || {
+                let entries = fs::read_dir(&path).wait().unwrap();
                 for entry in entries {
                     let kind = if entry.file_type().is_dir() {
                         "dir"
@@ -37,17 +37,17 @@ fn main() {
 
         let ticker = {
             let running = running.clone();
-            ctx.spawn(move |ctx: &mut Context| {
+            spawn(move || {
                 let mut count = 0;
                 while running.load(Ordering::SeqCst) {
                     println!("[read_dir] {count}");
                     count += 1;
-                    ctx.yield_now();
+                    yield_now();
                 }
             })
         };
 
-        lister.join().wait(ctx).unwrap();
-        ticker.join().wait(ctx).unwrap();
+        lister.join().wait().unwrap();
+        ticker.join().wait().unwrap();
     });
 }

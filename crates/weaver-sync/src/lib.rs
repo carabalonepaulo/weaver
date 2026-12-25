@@ -3,7 +3,7 @@
 //! Every blocking action is an [`Operation`](weaver_sync_core::Operation): a
 //! primitive's verb method returns a lightweight operation value (`rx.recv()`,
 //! `tx.send(v)`, `sem.acquire()`, `token.cancelled()`, `sig.wait()`, ...)
-//! that can either block the current task with `.wait(ctx)` or be used as an
+//! that can either block the current task with `.wait()` or be used as an
 //! arm of `select!`. Operations are stack values owned by one task; they
 //! register their waiter in the primitive's own queue (no per-operation heap
 //! allocation).

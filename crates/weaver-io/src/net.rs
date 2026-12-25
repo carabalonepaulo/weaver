@@ -3,24 +3,24 @@
 //!
 //! Operation-first: `listener.accept()`, `stream.read(&mut buf)`,
 //! `stream.write(&buf)`, `udp.recv_from(&mut buf)` and `udp.send_to(&buf, addr)`
-//! return lightweight operation values. Use `.wait(ctx)` for blocking style or
-//! put them directly in `select!` to race against `ctx.sleep(d)` (timeout),
+//! return lightweight operation values. Use `.wait()` for blocking style or put
+//! them directly in `select!` to race against `sleep(d)` (timeout),
 //! `token.cancelled()` or another operation:
 //!
 //! ```ignore
-//! let n = stream.read(&mut buf).wait(ctx)?;
+//! let n = stream.read(&mut buf).wait()?;
 //!
-//! select!(ctx,
+//! select! {
 //!     n = stream.read(&mut buf) => { handle(&buf[..n]); }
 //!     _ = token.cancelled() => { break; }
-//!     _ = ctx.sleep(timeout) => { /* timed out */ }
-//! );
+//!     _ = sleep(timeout) => { /* timed out */ }
+//! }
 //! ```
 //!
 //! Each operation tries the syscall in `try_ready`; on `WouldBlock` it waits
-//! for readiness through [`Readiness`] and the select engine retries it
+//! for readiness through `Readiness` and the select engine retries it
 //! (`Complete::Pending`). Multi-syscall helpers (`read_exact`, `write_all`) stay
-//! blocking-style methods taking `&mut Context`; the `_with_cancel` variants
+//! blocking-style helper methods; the `_with_cancel` variants
 //! also take a `&CancelToken` and race each step against `token.cancelled()`.
 //!
 //! `bind`/`connect` are blocking-style because DNS resolution
@@ -36,7 +36,7 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use socket2::{Domain, Protocol, Socket, Type};
-use weaver_runtime::{Context, JoinError};
+use weaver_runtime::{JoinError, OperationExt, select_current, spawn_blocking};
 use weaver_sync::CancelToken;
 use weaver_sync_core::{Complete, Operation, Waker};
 
@@ -74,14 +74,10 @@ fn readiness_error<S: PollSource>(readiness: &mut Readiness<'_, S>) -> Option<io
     }
 }
 
-fn resolve<A: ToSocketAddrs + Send + 'static>(
-    ctx: &mut Context,
-    addr: A,
-) -> io::Result<Vec<SocketAddr>> {
-    match ctx
-        .spawn_blocking(move || addr.to_socket_addrs().map(|it| it.collect::<Vec<_>>()))
+fn resolve<A: ToSocketAddrs + Send + 'static>(addr: A) -> io::Result<Vec<SocketAddr>> {
+    match spawn_blocking(move || addr.to_socket_addrs().map(|it| it.collect::<Vec<_>>()))
         .join()
-        .wait(ctx)
+        .wait()
     {
         Ok(result) => result,
         Err(JoinError::Panicked(payload)) => std::panic::resume_unwind(payload),
@@ -98,16 +94,11 @@ fn no_addresses() -> io::Error {
 
 /// Races a single operation against `cancel.cancelled()` using the select
 /// engine directly (this crate sits below the `select!` macro).
-fn wait_or_cancel<O: Operation>(
-    ctx: &mut Context,
-    mut op: O,
-    cancel: &CancelToken,
-) -> Result<O::Output, io::Error> {
+fn wait_or_cancel<O: Operation>(mut op: O, cancel: &CancelToken) -> Result<O::Output, io::Error> {
     let mut cancelled = cancel.cancelled();
     let winner = {
-        let mut arms: [&mut dyn weaver_sync_core::OperationDyn; 2] =
-            [&mut op, &mut cancelled];
-        weaver_sync_core::select(ctx, &mut arms)
+        let mut arms: [&mut dyn weaver_sync_core::OperationDyn; 2] = [&mut op, &mut cancelled];
+        select_current(&mut arms)
     };
     if winner == 0 {
         Ok(op.take_output())
@@ -126,8 +117,8 @@ pub struct TcpListener {
 }
 
 impl TcpListener {
-    pub fn bind<A: ToSocketAddrs + Send + 'static>(ctx: &mut Context, addr: A) -> io::Result<Self> {
-        let addrs = resolve(ctx, addr)?;
+    pub fn bind<A: ToSocketAddrs + Send + 'static>(addr: A) -> io::Result<Self> {
+        let addrs = resolve(addr)?;
         let mut last_error = None;
         for addr in addrs {
             match std::net::TcpListener::bind(addr) {
@@ -152,7 +143,7 @@ impl TcpListener {
     }
 
     /// Operation that accepts one connection (single `accept` syscall retried
-    /// on readiness). Blocking form: `listener.accept().wait(ctx)`.
+    /// on readiness). Blocking form: `listener.accept().wait()`.
     pub fn accept(&self) -> Accept<'_> {
         Accept {
             listener: self,
@@ -229,14 +220,11 @@ pub struct TcpStream {
 
 impl TcpStream {
     /// Resolves `addr` on the blocking pool and connects (blocking style).
-    pub fn connect<A: ToSocketAddrs + Send + 'static>(
-        ctx: &mut Context,
-        addr: A,
-    ) -> io::Result<Self> {
-        let addrs = resolve(ctx, addr)?;
+    pub fn connect<A: ToSocketAddrs + Send + 'static>(addr: A) -> io::Result<Self> {
+        let addrs = resolve(addr)?;
         let mut last_error = None;
         for addr in addrs {
-            match Self::connect_addr(ctx, addr) {
+            match Self::connect_addr(addr) {
                 Ok(stream) => return Ok(stream),
                 Err(err) => last_error = Some(err),
             }
@@ -246,13 +234,13 @@ impl TcpStream {
 
     /// Connects to an already-resolved address (blocking style; nonblocking
     /// connect + readiness wait on writable + `take_error`).
-    pub fn connect_addr(ctx: &mut Context, addr: SocketAddr) -> io::Result<Self> {
+    pub fn connect_addr(addr: SocketAddr) -> io::Result<Self> {
         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nonblocking(true)?;
         match socket.connect(&addr.into()) {
             Ok(()) => {}
             Err(err) if retryable(&err) => {
-                Readiness::new(&socket, false, true).wait(ctx)?;
+                Readiness::new(&socket, false, true).wait()?;
                 if let Some(err) = socket.take_error()? {
                     return Err(err);
                 }
@@ -301,7 +289,7 @@ impl TcpStream {
     }
 
     /// Operation that reads into `buf` (single `read` syscall retried on
-    /// readiness). Blocking form: `stream.read(&mut buf).wait(ctx)`.
+    /// readiness). Blocking form: `stream.read(&mut buf).wait()`.
     pub fn read<'a, 'b>(&'a self, buf: &'b mut [u8]) -> Read<'a, 'b> {
         Read {
             stream: self,
@@ -323,10 +311,10 @@ impl TcpStream {
     }
 
     /// Reads until `buf` is filled (composite helper, blocking style).
-    pub fn read_exact(&self, ctx: &mut Context, buf: &mut [u8]) -> io::Result<()> {
+    pub fn read_exact(&self, buf: &mut [u8]) -> io::Result<()> {
         let mut off = 0;
         while off < buf.len() {
-            match self.read(&mut buf[off..]).wait(ctx)? {
+            match self.read(&mut buf[off..]).wait()? {
                 0 => return Err(eof_error()),
                 n => off += n,
             }
@@ -339,7 +327,6 @@ impl TcpStream {
     /// when the token is cancelled (bytes already read stay in `buf`).
     pub fn read_exact_with_cancel(
         &self,
-        ctx: &mut Context,
         buf: &mut [u8],
         cancel: &CancelToken,
     ) -> io::Result<()> {
@@ -348,7 +335,7 @@ impl TcpStream {
             if cancel.is_cancelled() {
                 return Err(cancelled_error());
             }
-            let n = match wait_or_cancel(ctx, self.read(&mut buf[off..]), cancel) {
+            let n = match wait_or_cancel(self.read(&mut buf[off..]), cancel) {
                 Ok(result) => result?,
                 Err(err) => return Err(err),
             };
@@ -361,10 +348,10 @@ impl TcpStream {
     }
 
     /// Writes all of `buf` (composite helper, blocking style).
-    pub fn write_all(&self, ctx: &mut Context, buf: &[u8]) -> io::Result<()> {
+    pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
         let mut off = 0;
         while off < buf.len() {
-            match self.write(&buf[off..]).wait(ctx)? {
+            match self.write(&buf[off..]).wait()? {
                 0 => return Err(write_zero_error()),
                 n => off += n,
             }
@@ -377,7 +364,6 @@ impl TcpStream {
     /// rolled back.
     pub fn write_all_with_cancel(
         &self,
-        ctx: &mut Context,
         buf: &[u8],
         cancel: &CancelToken,
     ) -> io::Result<()> {
@@ -386,7 +372,7 @@ impl TcpStream {
             if cancel.is_cancelled() {
                 return Err(cancelled_error());
             }
-            let n = match wait_or_cancel(ctx, self.write(&buf[off..]), cancel) {
+            let n = match wait_or_cancel(self.write(&buf[off..]), cancel) {
                 Ok(result) => result?,
                 Err(err) => return Err(err),
             };
@@ -517,8 +503,8 @@ pub struct UdpSocket {
 }
 
 impl UdpSocket {
-    pub fn bind<A: ToSocketAddrs + Send + 'static>(ctx: &mut Context, addr: A) -> io::Result<Self> {
-        let addrs = resolve(ctx, addr)?;
+    pub fn bind<A: ToSocketAddrs + Send + 'static>(addr: A) -> io::Result<Self> {
+        let addrs = resolve(addr)?;
         let mut last_error = None;
         for addr in addrs {
             match std::net::UdpSocket::bind(addr) {

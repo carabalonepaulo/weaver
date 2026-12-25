@@ -12,30 +12,30 @@ const ADDR: (&str, u16) = ("127.0.0.1", 5059);
 
 fn main() {
     let rt = Runtime::builder().worker_threads(2).build();
-    rt.block_on(|ctx: &mut Context| {
-        let listener = TcpListener::bind(ctx, ADDR).unwrap();
+    rt.block_on(|| {
+        let listener = TcpListener::bind(ADDR).unwrap();
         println!("[server] listening on {}", listener.local_addr().unwrap());
 
-        let server = ctx.spawn(move |ctx: &mut Context| {
-            let (client, peer) = listener.accept().wait(ctx).unwrap();
+        let server = spawn(move || {
+            let (client, peer) = listener.accept().wait().unwrap();
             println!("[server] accepted {peer}");
             println!("[server] closing client");
             drop(client);
             println!("[server] closed");
         });
 
-        let client = ctx.spawn(move |ctx: &mut Context| {
-            ctx.sleep(Duration::from_millis(50)).wait(ctx);
-            let client = TcpStream::connect(ctx, ADDR).unwrap();
+        let client = spawn(move || {
+            sleep(Duration::from_millis(50)).wait();
+            let client = TcpStream::connect(ADDR).unwrap();
             println!("[client] connected");
             println!("[client] waiting recv...");
             let mut buf = [0u8; 256];
-            let n = client.read(&mut buf).wait(ctx).unwrap();
+            let n = client.read(&mut buf).wait().unwrap();
             println!("[client] recv returned: {n}");
             println!("[client] closed");
         });
 
-        client.join().wait(ctx).unwrap();
-        server.join().wait(ctx).unwrap();
+        client.join().wait().unwrap();
+        server.join().wait().unwrap();
     });
 }

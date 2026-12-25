@@ -629,3 +629,42 @@ fn stress_pool_reuse() {
     assert_eq!(pool.active_count(), 0);
     assert!(pool.idle_count() <= 64);
 }
+
+#[test]
+fn user_data_slot_roundtrip_and_pool_reset() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    let mut pool = Pool::new(PoolOptions {
+        stack_reserve: 64 * 1024,
+        stack_commit: 4096,
+        max_idle: 4,
+    });
+
+    let co = pool
+        .acquire(|_ctx: Context| {
+            // Raw coroutines start with a null runtime slot.
+            assert!(crate::current_user_data().is_null());
+            crate::set_current_user_data(0x1234 as *mut ());
+            assert_eq!(crate::current_user_data(), 0x1234 as *mut ());
+            SEEN.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+    assert_eq!(co.resume(), Ok(State::Dead));
+    assert!(pool.release(co).is_ok());
+
+    // A recycled shell starts with the slot cleared again.
+    let co2 = pool
+        .acquire(|_ctx: Context| {
+            assert!(crate::current_user_data().is_null());
+            crate::set_current_user_data(0x5678 as *mut ());
+            assert_eq!(crate::current_user_data(), 0x5678 as *mut ());
+        })
+        .unwrap();
+    assert_eq!(co2.resume(), Ok(State::Dead));
+    assert!(pool.release(co2).is_ok());
+    assert_eq!(SEEN.load(Ordering::SeqCst), 1);
+
+    // Outside any coroutine the slot reads as null.
+    assert!(crate::current_user_data().is_null());
+}

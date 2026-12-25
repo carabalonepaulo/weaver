@@ -1,17 +1,16 @@
-//! Repeating timer helper built on the runtime's `ctx.sleep`.
+//! Repeating timer helper built on the runtime's `sleep`.
 
 use std::time::{Duration, Instant};
 
-use weaver_runtime::Context;
-use weaver_sync_core::Operation;
+use weaver_runtime::{OperationExt, sleep};
 
 /// Repeating timer with a fixed schedule (no drift from callback time).
 ///
-/// `tick(ctx)` blocks until the next deadline, then advances the schedule by
+/// `tick()` blocks until the next deadline, then advances the schedule by
 /// `period`. Missed periods (the task was delayed) are skipped rather than
 /// fired in a burst. Cancellation works like any other blocking call through
 /// forced unwind; wrap the loop in a task and cancel it, or race the body
-/// against `ctx.sleep`/other operations with `select!`.
+/// against `sleep`/other operations with `select!`.
 pub struct Ticker {
     period: Duration,
     next: Option<Instant>,
@@ -39,14 +38,14 @@ impl Ticker {
     }
 
     /// Waits for the next tick.
-    pub fn tick(&mut self, ctx: &mut Context) {
+    pub fn tick(&mut self) {
         let now = Instant::now();
         let deadline = match self.next {
             Some(t) => t,
             None => now + self.period,
         };
         if deadline > now {
-            ctx.sleep(deadline - now).wait(ctx);
+            sleep(deadline - now).wait();
         }
 
         let now = Instant::now();

@@ -5,14 +5,20 @@
 //! suspensions. Later phases add per-worker rings and work stealing without
 //! changing the contract seen by primitives.
 //!
-//! * [`Context`] is the explicit capability handed to every task. All blocking
-//!   operations take `&mut Context` (through the [`Park`] trait).
+//! * Each running task's internal context is attached to its coroutine (via
+//!   the coroutine's opaque user-data slot). Free functions and
+//!   [`OperationExt::wait`] resolve the current task from the running
+//!   coroutine, so ordinary functions and traits can block cooperatively
+//!   without threading a context parameter. The context is not part of the
+//!   public API; calling those functions outside a task panics.
 //! * A park attempt has an epoch. Wakers are bound to the epoch of the attempt
 //!   they were registered for, so late wakes from primitives that raced with
 //!   resumption are rejected instead of turning into spurious notifications.
 //! * Forced cancellation: tasks are cancelled by resuming the suspended
 //!   coroutine with `Coro::cancel`, which unwinds the stack (all destructors
-//!   run) and reports `Outcome::Cancelled` to the join cell.
+//!   run) and reports `Outcome::Cancelled` to the join cell. Blocking while
+//!   unwinding (for example suspending inside `Drop`) is not supported; the
+//!   runtime detects it when a suspension is attempted and panics/aborts.
 
 use std::any::Any;
 use std::cell::{RefCell, UnsafeCell};
@@ -840,7 +846,7 @@ impl RuntimeInner {
 
     fn spawn_task<F, R>(self: &Arc<Self>, f: F) -> JoinHandle<R>
     where
-        F: FnOnce(&mut Context) -> R + Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
         // SAFETY: 'static closure and result.
@@ -861,7 +867,7 @@ impl RuntimeInner {
         on_created: &mut dyn FnMut(&Arc<Task>),
     ) -> JoinHandle<R>
     where
-        F: FnOnce(&mut Context) -> R + Send + 'a,
+        F: FnOnce() -> R + Send + 'a,
         R: Send + 'a,
     {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -888,8 +894,14 @@ impl RuntimeInner {
                 // dropped and the guard still runs.
                 let _on_done = done_guard;
                 let mut ctx = Context::new(entry_task.clone(), coro_ctx);
-                let value = f(&mut ctx);
-                drop(ctx);
+                // Install the internal Context in the coroutine's opaque slot
+                // so the runtime free functions can reach the current task.
+                // `ctx` is not moved after this point while `f` runs.
+                coro::set_current_user_data((&mut ctx as *mut Context).cast::<()>());
+                // Declared after `ctx`: drops first (even on unwind), clearing
+                // the slot while the Context is still alive.
+                let _user_data_guard = UserDataGuard;
+                let value = f();
                 // Publish the value; completion (done + wake) happens in
                 // finish_task once the coroutine is dead.
                 entry_join.store(Ok(value));
@@ -926,7 +938,7 @@ impl RuntimeInner {
         on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> JoinHandle<R>
     where
-        F: FnOnce(&mut Context) -> R + 'static,
+        F: FnOnce() -> R + 'static,
         R: 'static,
     {
         let home = current_worker()
@@ -966,8 +978,9 @@ impl RuntimeInner {
             } = *payload;
             let _on_done = DoneGuard(on_done);
             let mut ctx = Context::new(entry_task, coro_ctx);
-            let value = f(&mut ctx);
-            drop(ctx);
+            coro::set_current_user_data((&mut ctx as *mut Context).cast::<()>());
+            let _user_data_guard = UserDataGuard;
+            let value = f();
             entry_join.store(Ok(value));
         });
 
@@ -1353,7 +1366,7 @@ pub struct JoinHandle<R> {
 
 impl<R> JoinHandle<R> {
     /// Returns the operation that waits until the target task finishes.
-    /// `handle.join().wait(ctx)` blocks the current task; `select!` can wait
+    /// `handle.join().wait()` blocks the current task; `select!` can wait
     /// on `handle.join()` too.
     pub fn join(self) -> Join<R> {
         Join {
@@ -1364,7 +1377,7 @@ impl<R> JoinHandle<R> {
     }
 
     /// Blocks the calling OS thread until the target finishes. Must not be
-    /// called from inside a task (use `handle.join().wait(ctx)` there).
+    /// called from inside a task (use `handle.join().wait()` there).
     pub fn wait(self) -> Result<R, JoinError> {
         self.join.wait_blocking()
     }
@@ -1475,13 +1488,12 @@ impl<R> Drop for Join<R> {
 /// or cancelled task yields `Err` in its slot; the remaining tasks are still
 /// waited for).
 pub fn join_many<T: Send + 'static>(
-    ctx: &mut Context,
     handles: impl IntoIterator<Item = JoinHandle<T>>,
 ) -> Vec<Result<T, JoinError>> {
     let handles: Vec<JoinHandle<T>> = handles.into_iter().collect();
     let mut out = Vec::with_capacity(handles.len());
     for handle in handles {
-        out.push(handle.join().wait(ctx));
+        out.push(wait_current(handle.join()));
     }
     out
 }
@@ -1491,7 +1503,6 @@ pub fn join_many<T: Send + 'static>(
 /// in the vector (with the last one moved into the winner's slot). Returns
 /// `None` when `handles` is empty.
 pub fn join_any<T: Send + 'static>(
-    ctx: &mut Context,
     handles: &mut Vec<JoinHandle<T>>,
 ) -> Option<(usize, Result<T, JoinError>)> {
     loop {
@@ -1501,13 +1512,16 @@ pub fn join_any<T: Send + 'static>(
         for i in 0..handles.len() {
             if handles[i].is_finished() {
                 let handle = handles.swap_remove(i);
-                let result = handle.join().wait(ctx);
+                let result = wait_current(handle.join());
                 return Some((i, result));
             }
         }
 
+        let ptr = current_ctx_ptr();
+        // SAFETY: Context is private; the borrow ends before the loop repeats.
+        let park = unsafe { &mut *ptr };
         let mut guard = JoinAnyGuard::<T> { cells: Vec::new() };
-        let woke = Park::park(ctx, &mut |waker| {
+        let woke = Park::park(park, &mut |waker| {
             guard.cells.clear();
             for handle in handles.iter() {
                 let mut st = lock(&handle.join.state);
@@ -1528,7 +1542,7 @@ pub fn join_any<T: Send + 'static>(
         });
         drop(guard);
         if woke {
-            let _ = Park::take_event(ctx);
+            let _ = Park::take_event(park);
         }
         // Loop: the try pass above collects whichever handle finished.
     }
@@ -1759,7 +1773,7 @@ impl<'scope, T> ScopedJoinHandle<'scope, T> {
     }
 }
 
-/// A structured scope (see [`Context::scope`]).
+/// A structured scope (see [`scope`]).
 pub struct Scope<'scope, 'env: 'scope> {
     data: Arc<ScopeData>,
     scope: PhantomData<&'scope mut &'scope ()>,
@@ -1771,7 +1785,7 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
     /// waits for it (or cancels and drains it on unwind) before returning.
     pub fn spawn<F, T>(&'scope self, f: F) -> ScopedJoinHandle<'scope, T>
     where
-        F: FnOnce(&mut Context) -> T + Send + 'scope,
+        F: FnOnce() -> T + Send + 'scope,
         T: Send + 'scope,
     {
         {
@@ -1828,13 +1842,12 @@ impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
 }
 
 // ---------------------------------------------------------------------------
-// Context (explicit capability handed to tasks)
+// Task context (internal) and current-task free functions
 // ---------------------------------------------------------------------------
 
-/// Cloneable handle to the runtime's blocking pool (see
-/// [`Context::blocking_handle`]). Objects created inside a task (e.g. a file
-/// handle) can keep one to schedule blocking-pool operations later without
-/// holding a `Context`.
+/// Cloneable handle to the runtime's blocking pool (see [`blocking_handle`]).
+/// Objects created inside a task (e.g. a file handle) can keep one to schedule
+/// blocking-pool operations later without running on a task.
 #[derive(Clone)]
 pub struct BlockingHandle {
     inner: Arc<RuntimeInner>,
@@ -1842,7 +1855,7 @@ pub struct BlockingHandle {
 
 impl BlockingHandle {
     /// Runs a blocking closure on the runtime's blocking thread pool; see
-    /// [`Context::spawn_blocking`].
+    /// [`spawn_blocking`].
     pub fn spawn<F, R>(&self, f: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -1891,9 +1904,11 @@ impl std::fmt::Debug for BlockingHandle {
     }
 }
 
-/// The context of the current task. Every blocking operation takes
-/// `&mut Context`; there is no thread-local implicit context.
-pub struct Context {
+/// Internal per-task context. It lives on the coroutine stack for the lifetime
+/// of the task and is installed in the coroutine's opaque `user_data` slot so
+/// runtime free functions can reach the current task. It is deliberately not
+/// part of the public API.
+struct Context {
     task: Arc<Task>,
     coro_ctx: coro::Context,
 }
@@ -1903,118 +1918,7 @@ impl Context {
         Context { task, coro_ctx }
     }
 
-    /// Spawns a detached task on the runtime. The closure is `Send + 'static`
-    /// and may run on any worker between suspensions.
-    ///
-    /// There is no implicit cancellation token: create a
-    /// [`weaver_sync::CancelToken`] and pass it explicitly to a task that
-    /// should observe cooperative cancellation.
-    pub fn spawn<F, R>(&mut self, f: F) -> JoinHandle<R>
-    where
-        F: FnOnce(&mut Context) -> R + Send + 'static,
-        R: Send + 'static,
-    {
-        // SAFETY: 'static closure and result.
-        unsafe { self.task.rt.spawn_task_raw(f, None, &mut |_| {}) }
-    }
-
-    /// Runs a blocking closure (`FnOnce() -> R + Send + 'static`) on the
-    /// runtime's blocking thread pool and returns a `JoinHandle` for its
-    /// result. The calling task can wait with `handle.join().wait(ctx)` or
-    /// `select!`. Cancelling the wait does not interrupt an in-flight blocking
-    /// call: the job finishes on its thread and its result is dropped there.
-    pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
-    {
-        self.task.rt.spawn_blocking(f)
-    }
-
-    /// Cloneable handle to the runtime's blocking pool, for scheduling
-    /// blocking work after this task (or its `Context`) is gone.
-    pub fn blocking_handle(&self) -> BlockingHandle {
-        BlockingHandle {
-            inner: self.task.rt.clone(),
-        }
-    }
-
-    /// Spawns a pinned task that only ever runs on the current worker. The
-    /// closure and result need not be `Send` (so it may capture `Rc`,
-    /// `RefCell`, thread-local handles, ...); it is never migrated. Wakes from
-    /// other threads are routed to this worker's remote injector.
-    pub fn spawn_local<F, R>(&mut self, f: F) -> JoinHandle<R>
-    where
-        F: FnOnce(&mut Context) -> R + 'static,
-        R: 'static,
-    {
-        // SAFETY: pinned task; never rescheduled on another worker.
-        unsafe { self.task.rt.spawn_task_local_raw(f, None) }
-    }
-
-    /// Structured scope: `f` receives the [`Scope`] and the explicit
-    /// [`Context`]. Tasks spawned with [`Scope::spawn`] may borrow local data.
-    ///
-    /// `scope` waits for every scoped child before returning, so borrowed
-    /// data stays valid. If `f` panics the scope cancels all children, waits
-    /// for them, then resumes unwinding. If the current task is force-cancelled
-    /// while scopes are open, the cancellation is deferred: scopes cancel
-    /// their children and the task unwinds only after all scoped children
-    /// finished, so `Drop` code can never free data a child still uses.
-    pub fn scope<'env, F, T>(&mut self, f: F) -> T
-    where
-        F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>, &mut Context) -> T,
-    {
-        let data = Arc::new(ScopeData {
-            rt: self.task.rt.clone(),
-            cancelled: AtomicBool::new(false),
-            parent: Arc::downgrade(&self.task),
-            state: Mutex::new(ScopeState {
-                pending: 0,
-                children: Vec::new(),
-                waiters: WaitQueue::new(),
-            }),
-        });
-
-        lock(&self.task.scopes).push(Arc::downgrade(&data));
-        let guard = ScopeGuard { data: data.clone() };
-        let scope = Scope {
-            data: data.clone(),
-            scope: PhantomData,
-            env: PhantomData,
-        };
-
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&scope, self)));
-
-        match result {
-            Ok(value) => {
-                // Wait for all scoped children before returning (borrowed data
-                // stays valid until here).
-                data.done_op().wait(self);
-                drop(guard);
-                value
-            }
-            Err(payload) => {
-                if coro::is_cancel_payload(payload.as_ref()) {
-                    // Force-cancellation was delivered to this task only after
-                    // all scopes drained their children; just keep unwinding.
-                    drop(guard);
-                    std::panic::resume_unwind(payload);
-                }
-                // A user panic inside the closure: cancel and drain all
-                // children before letting the parent continue unwinding.
-                data.cancel();
-                data.done_op().wait(self);
-                drop(guard);
-                std::panic::resume_unwind(payload);
-            }
-        }
-    }
-
-    /// Suspends the current task until the runtime schedules it again, letting
-    /// other tasks run. Equivalent to the Odin `reschedule()` (no lost wake:
-    /// placed at the back of the run queue).
-    pub fn yield_now(&mut self) {
+    fn yield_now_impl(&mut self) {
         // Running -> Yielding with a fresh epoch (stale wakers rejected).
         loop {
             let s = self.task.state.load(Ordering::Acquire);
@@ -2046,17 +1950,202 @@ impl Context {
             }
         }
     }
+}
 
-    /// Returns the operation that completes after `dur`:
-    /// `ctx.sleep(d).wait(ctx)` parks the current task; `select!(ctx, _ =
-    /// ctx.sleep(d) => ...)` is a timeout arm. Cancellation-safe: the pending
-    /// timer is removed when the operation is dropped on unwind.
-    pub fn sleep(&self, dur: Duration) -> Sleep {
-        Sleep {
-            rt: self.task.rt.clone(),
-            deadline: Instant::now() + dur,
-            out: UnsafeCell::new(None),
-            reg: None,
+/// Clears the current coroutine's runtime context slot when a task entry exits
+/// normally or by unwind.
+struct UserDataGuard;
+
+impl Drop for UserDataGuard {
+    fn drop(&mut self) {
+        coro::set_current_user_data(std::ptr::null_mut());
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn no_current_task() -> ! {
+    panic!("weaver: no current weaver task (blocking operation outside a task?)");
+}
+
+#[inline]
+fn current_ctx_ptr() -> *mut Context {
+    let ptr = coro::current_user_data() as *mut Context;
+    if ptr.is_null() {
+        no_current_task();
+    }
+    ptr
+}
+
+#[inline]
+fn current_rt() -> Arc<RuntimeInner> {
+    let ptr = current_ctx_ptr();
+    // SAFETY: while a task runs, its internal Context lives at a stable stack
+    // address on the coroutine and only this task accesses it. Only the Arc is
+    // cloned here; no Context borrow is held across user code.
+    let ctx = unsafe { &*ptr };
+    ctx.task.rt.clone()
+}
+
+#[inline]
+fn current_task_arc() -> Arc<Task> {
+    let ptr = current_ctx_ptr();
+    // SAFETY: see `current_rt`.
+    let ctx = unsafe { &*ptr };
+    ctx.task.clone()
+}
+
+/// Blocks `op` using the current task's park capability.
+///
+/// Low-level runtime/facade helper; applications use [`OperationExt::wait`].
+/// Panics when called outside a weaver task.
+#[doc(hidden)]
+pub fn wait_current<O: Operation>(op: O) -> O::Output {
+    let ptr = current_ctx_ptr();
+    // SAFETY: Context is private and never exposed to user code, so no other
+    // reference to it exists while this blocking call runs.
+    unsafe { op.wait_on(&mut *ptr) }
+}
+
+/// Runs the select engine using the current task's park capability.
+#[doc(hidden)]
+pub fn select_current(arms: &mut [&mut dyn weaver_sync_core::OperationDyn]) -> usize {
+    let ptr = current_ctx_ptr();
+    // SAFETY: see `wait_current`.
+    unsafe { weaver_sync_core::select(&mut *ptr, arms) }
+}
+
+/// Blocking `.wait()` for every [`Operation`], using the current task's park.
+pub trait OperationExt: Operation + Sized {
+    /// Blocks the current task until this operation completes and returns its
+    /// output.
+    ///
+    /// Panics if called outside a weaver task. Suspending while unwinding (for
+    /// example a blocking call from `Drop` during a panic or forced
+    /// cancellation) is not supported and aborts via the coroutine unwinding
+    /// guard.
+    fn wait(self) -> Self::Output {
+        wait_current(self)
+    }
+}
+
+impl<O: Operation> OperationExt for O {}
+
+/// Spawns a detached task on the current runtime. Must be called from inside a
+/// weaver task; use [`Runtime::spawn`] to spawn from outside.
+pub fn spawn<F, R>(f: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    current_rt().spawn_task(f)
+}
+
+/// Spawns a pinned (`spawn_local`) task on the current worker. The closure and
+/// result need not be `Send`; the task never leaves this worker.
+pub fn spawn_local<F, R>(f: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + 'static,
+    R: 'static,
+{
+    let rt = current_rt();
+    // SAFETY: pinned task; never rescheduled on another worker.
+    unsafe { rt.spawn_task_local_raw(f, None) }
+}
+
+/// Runs a blocking closure on the current runtime's blocking thread pool.
+pub fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    current_rt().spawn_blocking(f)
+}
+
+/// Cloneable handle to the current runtime's blocking pool, for scheduling
+/// blocking work after the current task is gone.
+pub fn blocking_handle() -> BlockingHandle {
+    BlockingHandle { inner: current_rt() }
+}
+
+/// Returns the operation that completes after `dur`:
+/// `sleep(d).wait()` parks the current task; `select! { _ = sleep(d) => ... }`
+/// is a timeout arm. Cancellation-safe: the pending timer is removed when the
+/// operation is dropped on unwind.
+pub fn sleep(dur: Duration) -> Sleep {
+    Sleep {
+        rt: current_rt(),
+        deadline: Instant::now() + dur,
+        out: UnsafeCell::new(None),
+        reg: None,
+    }
+}
+
+/// Suspends the current task until the runtime schedules it again, letting
+/// other tasks run (equivalent to the Odin `reschedule()`; no lost wake: the
+/// task is placed at the back of the run queue).
+pub fn yield_now() {
+    let ptr = current_ctx_ptr();
+    // SAFETY: see `wait_current`; no other reference is live here.
+    unsafe { (*ptr).yield_now_impl() }
+}
+
+/// Structured scope: `f` receives the [`Scope`]. Tasks spawned with
+/// [`Scope::spawn`] may borrow local data.
+///
+/// `scope` waits for every scoped child before returning, so borrowed data
+/// stays valid. If `f` panics the scope cancels all children, waits for them,
+/// then resumes unwinding. If the current task is force-cancelled while scopes
+/// are open, the cancellation is deferred: scopes cancel their children and
+/// the task unwinds only after all scoped children finished, so `Drop` code can
+/// never free data a child still uses.
+pub fn scope<'env, F, T>(f: F) -> T
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
+{
+    let task = current_task_arc();
+    let data = Arc::new(ScopeData {
+        rt: task.rt.clone(),
+        cancelled: AtomicBool::new(false),
+        parent: Arc::downgrade(&task),
+        state: Mutex::new(ScopeState {
+            pending: 0,
+            children: Vec::new(),
+            waiters: WaitQueue::new(),
+        }),
+    });
+
+    lock(&task.scopes).push(Arc::downgrade(&data));
+    let guard = ScopeGuard { data: data.clone() };
+    let scope = Scope {
+        data: data.clone(),
+        scope: PhantomData,
+        env: PhantomData,
+    };
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&scope)));
+
+    match result {
+        Ok(value) => {
+            // Wait for all scoped children before returning (borrowed data
+            // stays valid until here).
+            wait_current(data.done_op());
+            drop(guard);
+            value
+        }
+        Err(payload) => {
+            if coro::is_cancel_payload(payload.as_ref()) {
+                // Force-cancellation was delivered to this task only after all
+                // scopes drained their children; just keep unwinding.
+                drop(guard);
+                std::panic::resume_unwind(payload);
+            }
+            // A user panic inside the closure: cancel and drain all children
+            // before letting the parent continue unwinding.
+            data.cancel();
+            wait_current(data.done_op());
+            drop(guard);
+            std::panic::resume_unwind(payload);
         }
     }
 }
@@ -2176,7 +2265,7 @@ impl Park for Context {
     }
 }
 
-/// Operation that completes after a duration (see [`Context::sleep`]).
+/// Operation that completes after a duration (see [`sleep`]).
 /// Blocking sleep and `select!` timeouts are the same operation.
 pub struct Sleep {
     rt: Arc<RuntimeInner>,
@@ -2382,7 +2471,7 @@ impl Runtime {
     /// running on the worker threads.
     pub fn block_on<F, R>(&self, f: F) -> R
     where
-        F: FnOnce(&mut Context) -> R + Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
         let handle = self.inner.spawn_task(f);
@@ -2396,14 +2485,15 @@ impl Runtime {
     /// Spawns a task from outside any task context.
     pub fn spawn<F, R>(&self, f: F) -> JoinHandle<R>
     where
-        F: FnOnce(&mut Context) -> R + Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
         self.inner.spawn_task(f)
     }
 
     /// Runs a blocking closure on the runtime's blocking thread pool (for
-    /// filesystem, DNS, ...); see [`Context::spawn_blocking`].
+    /// filesystem, DNS, ...); see [`spawn_blocking`] for the task-context free
+    /// function.
     pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,

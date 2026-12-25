@@ -10,19 +10,19 @@
 //!
 //! ```ignore
 //! // blocking style
-//! let data: Vec<u8> = fs::read(ctx, path).wait(ctx)?;
+//! let data: Vec<u8> = fs::read(path).wait()?;
 //!
 //! // select with timeout / cancellation
-//! select!(ctx,
-//!     r = fs::read(ctx, path) => { let data = r?; ... }
+//! select! {
+//!     r = fs::read(path) => { let data = r?; ... }
 //!     _ = token.cancelled() => { ... }
-//!     _ = ctx.sleep(timeout) => { ... }
-//! );
+//!     _ = sleep(timeout) => { ... }
+//! }
 //! ```
 //!
-//! `File` and `DirEntry` keep a [`BlockingHandle`], so their operations don't
-//! need `ctx` at creation: `file.read(&mut buf)` / `file.write(data)` return
-//! operations directly (blocking form via `.wait(ctx)`). Borrowed write
+//! `File` and `DirEntry` keep a [`BlockingHandle`], so their operations return
+//! directly without any context parameter: `file.read(&mut buf)` /
+//! `file.write(data)` (blocking form via `.wait()`). Borrowed write
 //! buffers are copied into owned job data only when the operation registers,
 //! not when it is constructed.
 //!
@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use weaver_runtime::{BlockingHandle, BlockingJob, Context};
+use weaver_runtime::{BlockingHandle, BlockingJob, blocking_handle};
 use weaver_sync_core::{Complete, Operation, Waker, wake_waiter};
 
 pub use std::fs::{FileType, Metadata, Permissions};
@@ -293,7 +293,7 @@ fn lock_file(file: &Mutex<std::fs::File>) -> std::sync::MutexGuard<'_, std::fs::
 }
 
 /// An opened file. Methods submit jobs to the blocking pool using the stored
-/// [`BlockingHandle`] and return operations (blocking form: `.wait(ctx)`).
+/// [`BlockingHandle`] and return operations (blocking form: `.wait()`).
 pub struct File {
     inner: Arc<Mutex<std::fs::File>>,
     handle: BlockingHandle,
@@ -314,7 +314,7 @@ impl File {
     }
 
     /// Operation that reads up to `buf.len()` bytes into `buf`; blocking form:
-    /// `file.read(&mut buf).wait(ctx)?`.
+    /// `file.read(&mut buf).wait()?`.
     ///
     /// The job reads into an owned staging buffer (allocated by the worker,
     /// sized to `buf.len()`) and the bytes are copied into `buf` when the
@@ -550,12 +550,11 @@ impl OpenOptions {
 
     pub fn open<P: AsRef<Path>>(
         &self,
-        ctx: &Context,
         path: P,
     ) -> impl Operation<Output = io::Result<File>> + use<P> {
         let opts = self.inner.clone();
         let path = path.as_ref().to_path_buf();
-        job_op(ctx.blocking_handle(), move |handle| {
+        job_op(blocking_handle(), move |handle| {
             let handle = handle.clone();
             FnJob(move || {
                 let file = opts.open(path)?;
@@ -570,11 +569,10 @@ impl OpenOptions {
 // ---------------------------------------------------------------------------
 
 pub fn open<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<File>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |handle| {
+    job_op(blocking_handle(), move |handle| {
         let handle = handle.clone();
         FnJob(move || {
             let file = std::fs::File::open(path)?;
@@ -584,11 +582,10 @@ pub fn open<P: AsRef<Path>>(
 }
 
 pub fn create<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<File>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |handle| {
+    job_op(blocking_handle(), move |handle| {
         let handle = handle.clone();
         FnJob(move || {
             let file = std::fs::File::create(path)?;
@@ -598,21 +595,19 @@ pub fn create<P: AsRef<Path>>(
 }
 
 pub fn read<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<Vec<u8>>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::read(path))
     })
 }
 
 pub fn read_to_string<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<String>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::read_to_string(path))
     })
 }
@@ -620,160 +615,145 @@ pub fn read_to_string<P: AsRef<Path>>(
 /// Operation that writes `contents` to `path`. The contents are copied into
 /// owned job data only when the operation registers (parks).
 pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(
-    ctx: &Context,
     path: P,
     contents: C,
 ) -> impl Operation<Output = io::Result<()>> + use<P, C> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         let contents = contents.as_ref().to_vec();
         FnJob(move || std::fs::write(path, contents))
     })
 }
 
 pub fn metadata<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<Metadata>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::metadata(path))
     })
 }
 
 pub fn symlink_metadata<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<Metadata>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::symlink_metadata(path))
     })
 }
 
 pub fn try_exists<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<bool>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || path.try_exists())
     })
 }
 
 pub fn canonicalize<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<PathBuf>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::canonicalize(path))
     })
 }
 
 pub fn read_link<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<PathBuf>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::read_link(path))
     })
 }
 
 pub fn create_dir<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::create_dir(path))
     })
 }
 
 pub fn create_dir_all<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::create_dir_all(path))
     })
 }
 
 pub fn remove_file<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::remove_file(path))
     })
 }
 
 pub fn remove_dir<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::remove_dir(path))
     })
 }
 
 pub fn remove_dir_all<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::remove_dir_all(path))
     })
 }
 
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(
-    ctx: &Context,
     from: P,
     to: Q,
 ) -> impl Operation<Output = io::Result<()>> + use<P, Q> {
     let from = from.as_ref().to_path_buf();
     let to = to.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::rename(from, to))
     })
 }
 
 pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(
-    ctx: &Context,
     from: P,
     to: Q,
 ) -> impl Operation<Output = io::Result<u64>> + use<P, Q> {
     let from = from.as_ref().to_path_buf();
     let to = to.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::copy(from, to))
     })
 }
 
 pub fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(
-    ctx: &Context,
     original: P,
     link: Q,
 ) -> impl Operation<Output = io::Result<()>> + use<P, Q> {
     let original = original.as_ref().to_path_buf();
     let link = link.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::hard_link(original, link))
     })
 }
 
 pub fn set_permissions<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
     perm: Permissions,
 ) -> impl Operation<Output = io::Result<()>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |_| {
+    job_op(blocking_handle(), move |_| {
         FnJob(move || std::fs::set_permissions(path, perm))
     })
 }
@@ -810,11 +790,10 @@ impl DirEntry {
 
 /// Reads all entries of `path` on the blocking pool (directory order).
 pub fn read_dir<P: AsRef<Path>>(
-    ctx: &Context,
     path: P,
 ) -> impl Operation<Output = io::Result<Vec<DirEntry>>> + use<P> {
     let path = path.as_ref().to_path_buf();
-    job_op(ctx.blocking_handle(), move |handle| {
+    job_op(blocking_handle(), move |handle| {
         let job_handle = handle.clone();
         FnJob(move || {
             let mut entries = Vec::new();

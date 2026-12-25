@@ -6,14 +6,14 @@ use weaver::prelude::*;
 #[test]
 fn ticker_ticks_on_schedule() {
     let rt = Runtime::builder().worker_threads(1).build();
-    rt.block_on(|ctx: &mut Context| {
+    rt.block_on(|| {
         let period = Duration::from_millis(10);
         let mut ticker = Ticker::new(period);
         assert_eq!(ticker.period(), period);
 
         let start = Instant::now();
         for _ in 0..3 {
-            ticker.tick(ctx);
+            ticker.tick();
         }
         let elapsed = start.elapsed();
         // Three ticks: first at ~10ms, third at ~30ms (allow slack for timers).
@@ -28,7 +28,7 @@ fn ticker_ticks_on_schedule() {
 
         ticker.reset();
         let before = Instant::now();
-        ticker.tick(ctx);
+        ticker.tick();
         assert!(before.elapsed() >= Duration::from_millis(8));
     });
 }
@@ -36,17 +36,17 @@ fn ticker_ticks_on_schedule() {
 #[test]
 fn ticker_loop_cancellable() {
     let rt = Runtime::builder().worker_threads(1).build();
-    rt.block_on(|ctx: &mut Context| {
-        let worker = ctx.spawn(|ctx: &mut Context| {
+    rt.block_on(|| {
+        let worker = spawn(|| {
             let mut ticker = Ticker::new(Duration::from_millis(5));
             loop {
-                ticker.tick(ctx);
+                ticker.tick();
             }
         });
-        ctx.sleep(Duration::from_millis(18)).wait(ctx);
+        sleep(Duration::from_millis(18)).wait();
         worker.cancel();
         assert!(matches!(
-            worker.join().wait(ctx),
+            worker.join().wait(),
             Err(JoinError::Cancelled)
         ));
     });

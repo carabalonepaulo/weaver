@@ -3,20 +3,20 @@
 use weaver::prelude::*;
 
 #[weaver::main(worker_threads = 2)]
-fn main(ctx: &mut Context) {
+fn main() {
     let (tx, rx) = unbounded::<u32>();
-    let producer = ctx.spawn(move |ctx: &mut Context| {
+    let producer = spawn(move || {
         for i in 1..=4 {
-            tx.send(i).wait(ctx).unwrap();
+            tx.send(i).wait().unwrap();
         }
     });
-    let consumer = ctx.spawn(move |ctx: &mut Context| {
+    let consumer = spawn(move || {
         let mut sum = 0;
-        while let Some(v) = rx.recv().wait(ctx) {
+        while let Some(v) = rx.recv().wait() {
             sum += v;
         }
         sum
     });
-    producer.join().wait(ctx).unwrap();
-    println!("sum = {}", consumer.join().wait(ctx).unwrap());
+    producer.join().wait().unwrap();
+    println!("sum = {}", consumer.join().wait().unwrap());
 }

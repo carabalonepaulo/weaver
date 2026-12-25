@@ -2,7 +2,7 @@
 //!
 //! RAII version of `async/oneshot.odin`: the sender consumes itself on `send`,
 //! the value lives in the shared state, receiving is an [`Operation`]
-//! (`rx.recv().wait(ctx)` or `select!`), and dropping the sender without
+//! (`rx.recv().wait()` or `select!`), and dropping the sender without
 //! sending wakes parked receivers with `Closed`.
 
 use std::cell::UnsafeCell;

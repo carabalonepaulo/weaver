@@ -5,8 +5,8 @@
 //! cannot be stolen by a late `try_acquire`. FIFO order is preserved. The RAII
 //! [`Permit`] releases on drop (the Odin `guard(sem)`).
 //!
-//! Acquiring is an [`Operation`]: `sem.acquire().wait(ctx)` to block or
-//! `select!(ctx, p = sem.acquire() => ...)`.
+//! Acquiring is an [`Operation`]: `sem.acquire().wait()` to block or
+//! `select! { p = sem.acquire() => ... }`.
 //!
 //! Cancellation safety: if a task is granted a permit and then force-unwound
 //! before resuming, the operation's `Drop` passes the permit on.

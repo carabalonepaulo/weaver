@@ -8,7 +8,7 @@
 //! `drop` callback is gone). Delivery clones the ring value per receiver, so
 //! `T: Clone`.
 //!
-//! Receiving is an [`Operation`]: `sub.recv().wait(ctx)` or `select!`.
+//! Receiving is an [`Operation`]: `sub.recv().wait()` or `select!`.
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;

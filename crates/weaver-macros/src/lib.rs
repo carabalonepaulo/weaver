@@ -3,7 +3,7 @@
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::parse::Parser;
-use syn::{FnArg, ItemFn, LitInt, LitStr, Path, parse_macro_input};
+use syn::{ItemFn, LitInt, LitStr, Path, parse_macro_input};
 
 #[derive(Default)]
 struct MainArgs {
@@ -16,17 +16,18 @@ struct MainArgs {
 ///
 /// ```ignore
 /// #[weaver::main]
-/// fn main(ctx: &mut weaver::Context) -> std::io::Result<()> {
-///     let data = weaver::io::fs::read(ctx, "hello.txt").wait(ctx)?;
+/// fn main() -> std::io::Result<()> {
+///     let data = weaver::io::fs::read("hello.txt").wait()?;
 ///     println!("{} bytes", data.len());
 ///     Ok(())
 /// }
 /// ```
 ///
-/// The annotated function may take zero or one parameter (`&mut Context`).
-/// The generated synchronous function keeps the original name, visibility and
-/// return type; it builds a runtime and runs the body with `Runtime::block_on`.
-/// The return type must therefore satisfy `block_on`'s `Send + 'static` bound.
+/// The annotated function takes no parameters (the current task context is
+/// internal to the runtime). The generated synchronous function keeps the
+/// original name, visibility and return type; it builds a runtime and runs the
+/// body with `Runtime::block_on`. The return type must therefore satisfy
+/// `block_on`'s `Send + 'static` bound.
 ///
 /// Options:
 /// * `worker_threads = N` — number of worker threads (default: available
@@ -80,7 +81,7 @@ fn expand(input: ItemFn, args: MainArgs) -> syn::Result<proc_macro2::TokenStream
     if sig.asyncness.is_some() {
         return Err(syn::Error::new_spanned(
             sig.asyncness,
-            "weaver::main functions are blocking-style (no async/await); write `fn main(ctx: &mut Context)`",
+            "weaver::main functions are blocking-style (no async/await); write `fn main()`",
         ));
     }
     if let Some(constness) = sig.constness {
@@ -114,35 +115,11 @@ fn expand(input: ItemFn, args: MainArgs) -> syn::Result<proc_macro2::TokenStream
         ));
     }
 
-    let mut ctx_pat = None;
-    match sig.inputs.len() {
-        0 => {}
-        1 => match &sig.inputs[0] {
-            FnArg::Receiver(receiver) => {
-                return Err(syn::Error::new_spanned(
-                    receiver,
-                    "weaver::main cannot be applied to a method with `self`",
-                ));
-            }
-            FnArg::Typed(pat_type) => {
-                ctx_pat = Some(pat_type.pat.as_ref());
-            }
-        },
-        _ => {
-            return Err(syn::Error::new_spanned(
-                &sig.inputs,
-                "weaver::main functions take at most one parameter (`ctx: &mut Context`)",
-            ));
-        }
-    }
-    if let Some(pat) = ctx_pat {
-        // The parameter must be a plain binding, not a destructuring pattern.
-        if !matches!(pat, syn::Pat::Ident(_) | syn::Pat::Wild(_)) {
-            return Err(syn::Error::new_spanned(
-                pat,
-                "weaver::main parameter must be a simple `ctx` binding",
-            ));
-        }
+    if let Some(arg) = sig.inputs.first() {
+        return Err(syn::Error::new_spanned(
+            arg,
+            "weaver::main functions take no parameters (the task context is internal)",
+        ));
     }
 
     let krate: Path = args
@@ -163,21 +140,6 @@ fn expand(input: ItemFn, args: MainArgs) -> syn::Result<proc_macro2::TokenStream
         .map(|n| quote!(.max_blocking_threads(#n)))
         .unwrap_or_default();
 
-    let closure = match ctx_pat {
-        Some(pat) => quote! {
-            move |__weaver_ctx: &mut #krate::Context| {
-                let #pat = __weaver_ctx;
-                #block
-            }
-        },
-        None => quote! {
-            move |__weaver_ctx: &mut #krate::Context| {
-                let _ = __weaver_ctx;
-                #block
-            }
-        },
-    };
-
     Ok(quote! {
         #(#attrs)*
         #vis fn #name() #output {
@@ -185,7 +147,7 @@ fn expand(input: ItemFn, args: MainArgs) -> syn::Result<proc_macro2::TokenStream
                 #worker_threads
                 #max_blocking_threads
                 .build();
-            __weaver_rt.block_on(#closure)
+            __weaver_rt.block_on(move || #block)
         }
     })
 }
