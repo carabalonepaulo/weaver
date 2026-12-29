@@ -65,10 +65,6 @@ fn main() {
 - A task is a stackful coroutine that can suspend inside a blocking call and
   resume on any worker thread. Tasks are `Send` by default; `spawn_local`
   creates a pinned task that may capture `!Send` data and never migrates.
-- There is no `Context` parameter to thread through functions. The runtime
-  attaches the internal task context to the running coroutine, so
-  `Operation::wait()`, `spawn`, `sleep`, `scope` and friends use the current
-  task. Any function or trait method can block cooperatively.
 - Calling runtime free functions or `.wait()` outside a weaver task panics;
   this check is always present (the cold panic path is out of line).
 - The current-task pointer is internal runtime bookkeeping tied to the
